@@ -1,7 +1,7 @@
 local Config = {
     ShowPoints = true,
     ServerHopAfterHarvest = true, -- Any TimePoints decrease on a non-main account.
-    PointsDisplaySeconds = 15, -- 0 keeps the counter visible.
+    PointsDisplaySeconds = 0, -- Keep visible when resizing. Set to 15 for startup only.
     IdleChop = true, -- Random standing trees in Zones 1 through 3.
     TreeOffset = 3.5, -- Horizontal distance in studs from the trunk center.
     ChopRange = 5, -- Start swinging anywhere within this horizontal distance.
@@ -9,7 +9,7 @@ local Config = {
     AutoTutorial = true,
     AutoTrade = true, -- Main accepts anyone. Other accounts offer all points and chocolate.
     TradeStartSeconds = {10, 20}, -- Sender delay once the tutorial is clear.
-    MinimumPoints = 21, -- Trial threshold.
+    MinimumPoints = 51, -- 50 or fewer cannot send a request.
     MainUsername = "GurbPj",
     -- Optional past trades from before this version, keyed by sender ID.
     -- Example entry inside the braces: [123456789] = true,
@@ -146,20 +146,16 @@ task.spawn(function()
     local gui = Instance.new("ScreenGui")
     gui.Name = name
     gui.ResetOnSpawn = false
-    gui.IgnoreGuiInset = true
+    -- Use the top-left of the playable area, clear of Roblox's menu buttons.
+    gui.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets
     gui.DisplayOrder = 1000000
     local panel = Instance.new("Frame")
     panel.Name = "Balance"
-    panel.AnchorPoint = Vector2.new(0, 0.5)
-    panel.Position = UDim2.fromScale(0.025, 0.5)
-    panel.Size = UDim2.fromScale(0.32, 0.38)
+    panel.AnchorPoint = Vector2.new(0, 0)
+    panel.Position = UDim2.fromOffset(2, 2)
     panel.BackgroundColor3 = Color3.fromRGB(12, 20, 34)
     panel.BorderSizePixel = 0
     panel.Parent = gui
-    local bounds = Instance.new("UISizeConstraint")
-    bounds.MinSize = Vector2.new(132, 96)
-    bounds.MaxSize = Vector2.new(360, 246)
-    bounds.Parent = panel
     local corner = Instance.new("UICorner")
     corner.CornerRadius = UDim.new(0.09, 0)
     corner.Parent = panel
@@ -181,10 +177,27 @@ task.spawn(function()
         text.Parent = panel
         return text
     end
-    label("Title", "POINTS", 0.075, 0.15, border.Color)
+    local title = label("Title", "POINTS", 0.075, 0.15, border.Color)
     local count = label("TimePoints", "...", 0.24, 0.5, Color3.fromRGB(255, 225, 76))
-    label("Account", "@" .. plr.Name, 0.79, 0.13, Color3.fromRGB(241, 245, 255))
+    local account = label("Account", "@" .. plr.Name, 0.79, 0.13, Color3.fromRGB(241, 245, 255))
     gui.Parent = playerGui
+    local function layout()
+        local size = gui.AbsoluteSize
+        local compact = size.X <= 400 or size.Y <= 260
+        title.Visible = not compact
+        account.Visible = not compact
+        if compact then
+            panel.Size = UDim2.fromOffset(math.clamp(size.X - 4, 1, 96), math.clamp(size.Y - 4, 1, 38))
+            count.Position = UDim2.fromScale(0.04, 0.05)
+            count.Size = UDim2.fromScale(0.92, 0.9)
+        else
+            panel.Size = UDim2.fromOffset(math.clamp(size.X * 0.32, 132, 360), math.clamp(size.Y * 0.38, 96, 246))
+            count.Position = UDim2.fromScale(0.05, 0.24)
+            count.Size = UDim2.fromScale(0.9, 0.5)
+        end
+    end
+    gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(layout)
+    layout()
 
     local started = false
     local function refresh()
@@ -522,7 +535,7 @@ local session = reuse and previous or {player = plr, username = Config.MainUsern
 session.teleportToMain = Config.TeleportToMain
 session.requestVersion = 12
 session.configuredMinimum = Config.MinimumPoints
-session.minimumPoints = math.max(21, tonumber(Config.MinimumPoints) or 21)
+session.minimumPoints = math.max(51, tonumber(Config.MinimumPoints) or 51)
 session.alreadyTraded = Config.AlreadyTraded
 tradeEnv.EggHubTrade = session
 
