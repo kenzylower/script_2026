@@ -418,7 +418,7 @@ do
             watchChildren(lobby, function(zones)
                 if zones.Name ~= "TreeZones" then return end
                 watchChildren(zones, function(zone)
-                    if zone.Parent ~= zones or zone.Name:match("^Zone[123]$") then return end
+                    if zone.Parent ~= zones or zone.Name:match("^Zone[123456789]$") then return end
                     if zone.Name:match("^Zone%d+$") then
                         local name = zone.Name
                         zone:Destroy()
