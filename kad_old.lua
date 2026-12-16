@@ -419,7 +419,7 @@ do
             watchChildren(lobby, function(zones)
                 if zones.Name ~= "TreeZones" then return end
                 watchChildren(zones, function(zone)
-                    if zone.Parent ~= zones or zone.Name:match("^Zone[123]$") then return end
+                    if zone.Parent ~= zones or zone.Name:match("^Zone[123456789]$") then return end
                     if zone.Name:match("^Zone%d+$") then
                         local name = zone.Name
                         zone:Destroy()
@@ -1026,7 +1026,7 @@ local function pickIdleTree()
     end
 end
 
-if Config.IdleChop then
+if Config.IdleChop and plr.Name:lower() ~= Config.MainUsername:lower() then
     task.spawn(function()
         task.wait(5)
         local function chopOne()
