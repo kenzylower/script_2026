@@ -7,9 +7,11 @@ local Config = {
     ChopRange = 5, -- Start swinging anywhere within this horizontal distance.
     AntiAFK = true,
     AutoTutorial = true,
+    TutorialRetrySeconds = 12, -- Minimum time between attempts on the same step.
+    WalkSpeed = 22, -- Automatic walking only. Set to 0 for the game's normal speed.
     AutoTrade = true, -- Main accepts anyone. Other accounts offer all points and chocolate.
     TradeStartSeconds = {10, 20}, -- Sender delay once the tutorial is clear.
-    MinimumPoints = 51, -- 50 or fewer cannot send a request.
+    MinimumPoints = 21, -- Trial threshold.
     MainUsername = "GurbPj",
     -- Optional past trades from before this version, keyed by sender ID.
     -- Example entry inside the braces: [123456789] = true,
@@ -148,7 +150,8 @@ task.spawn(function()
     gui.ResetOnSpawn = false
     -- Use the top-left of the playable area, clear of Roblox's menu buttons.
     gui.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets
-    gui.DisplayOrder = 1000000
+    gui.DisplayOrder = 2147483647
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     local panel = Instance.new("Frame")
     panel.Name = "Balance"
     panel.AnchorPoint = Vector2.new(0, 0)
@@ -173,6 +176,7 @@ task.spawn(function()
         text.Font = Enum.Font.GothamBold
         text.TextColor3 = color
         text.TextScaled = true
+        text.ZIndex = 10
         text.Text = value
         text.Parent = panel
         return text
@@ -213,8 +217,23 @@ task.spawn(function()
             end
         end
     end
+    local lastStep = plr:GetAttribute("TutorialStep")
+    local function updateColor()
+        local step = plr:GetAttribute("TutorialStep")
+        if step ~= nil then lastStep = step end
+        local finished = plr:GetAttribute("ClientLoaded") == true and step == nil
+            and (lastStep == nil or lastStep == "Train")
+        count.TextColor3 = finished and Color3.fromRGB(255, 225, 76) or Color3.fromRGB(255, 55, 55)
+    end
     local listener = plr:GetAttributeChangedSignal("TimePoints"):Connect(refresh)
-    gui.Destroying:Connect(function() listener:Disconnect() end)
+    local stepListener = plr:GetAttributeChangedSignal("TutorialStep"):Connect(updateColor)
+    local loadListener = plr:GetAttributeChangedSignal("ClientLoaded"):Connect(updateColor)
+    gui.Destroying:Connect(function()
+        listener:Disconnect()
+        stepListener:Disconnect()
+        loadListener:Disconnect()
+    end)
+    updateColor()
     refresh()
 end)
 
@@ -245,7 +264,7 @@ task.spawn(function()
     gui.Name = name
     gui.ResetOnSpawn = false
     gui.IgnoreGuiInset = true
-    gui.DisplayOrder = 2147483647
+    gui.DisplayOrder = 2147483646
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Global
     pcall(function()
         gui.ScreenInsets = Enum.ScreenInsets.None
@@ -410,7 +429,14 @@ do
         end)
     end
 end
--- Use the character's normal walking speed. A newer route cancels the old one.
+-- Restore the original speed on arrival, interruption or error.
+local speedOwner, originalSpeed
+local function restoreSpeed()
+    if speedOwner and speedOwner.Parent and speedOwner.WalkSpeed == Config.WalkSpeed then
+        speedOwner.WalkSpeed = originalSpeed
+    end
+    speedOwner = nil
+end
 local paths = game:GetService("PathfindingService")
 local route = 0
 local function walkTo(goal, radius, allowed, inRange)
@@ -446,38 +472,47 @@ local function walkTo(goal, radius, allowed, inRange)
             if near() or (Vector3.new(d.X, 0, d.Z).Magnitude <= (inRange and 1 or 1.8) and math.abs(d.Y) < 5) then
                 return true
             end
-            if inRange then
-                if (root.Position - lastPosition).Magnitude >= 0.5 then
-                    lastPosition, lastProgress = root.Position, os.clock()
-                elseif os.clock() - lastProgress >= 1.5 then
-                    return false
-                end
+            if (root.Position - lastPosition).Magnitude >= 0.5 then
+                lastPosition, lastProgress = root.Position, os.clock()
+            elseif os.clock() - lastProgress >= (inRange and 1.5 or 3) then
+                return false
             end
             task.wait(0.1)
         until os.clock() >= deadline
         return false
     end
-    for attempt = 1, (inRange and 1 or 3) do
-        if not valid() or near() then break end
-        -- Approach the edge of a solid object from a walkable side.
-        local delta = root.Position - goal
-        local flat = Vector3.new(delta.X, 0, delta.Z)
-        local side = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(1, 0, 0)
-        if attempt == 2 then side = Vector3.new(-side.Z, 0, side.X) end
-        if attempt == 3 then side = Vector3.new(side.Z, 0, -side.X) end
-        local dest = inRange and goal or goal + side * math.min(3, radius * 0.5)
-        local path = paths:CreatePath({AgentCanJump = true, WaypointSpacing = 4})
-        local ok = pcall(function() path:ComputeAsync(root.Position, dest) end)
-        if not valid() then break end
-        if ok and path.Status == Enum.PathStatus.Success then
-            for _, point in ipairs(path:GetWaypoints()) do
-                if near() or not follow(point.Position, point.Action == Enum.PathWaypointAction.Jump) then break end
-            end
-        else
-            follow(dest, false)
+    local function followRoute()
+        if Config.WalkSpeed > hum.WalkSpeed and hum.WalkSpeed > 0 and valid() and not near() then
+            speedOwner, originalSpeed = hum, hum.WalkSpeed
+            hum.WalkSpeed = Config.WalkSpeed
         end
+        for attempt = 1, (inRange and 1 or 3) do
+            if not valid() or near() then break end
+            -- Approach the edge of a solid object from a walkable side.
+            local delta = root.Position - goal
+            local flat = Vector3.new(delta.X, 0, delta.Z)
+            local side = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(1, 0, 0)
+            if attempt == 2 then side = Vector3.new(-side.Z, 0, side.X) end
+            if attempt == 3 then side = Vector3.new(side.Z, 0, -side.X) end
+            local dest = inRange and goal or goal + side * math.min(3, radius * 0.5)
+            local path = paths:CreatePath({AgentCanJump = true, WaypointSpacing = 4})
+            local ok = pcall(function() path:ComputeAsync(root.Position, dest) end)
+            if not valid() then break end
+            if ok and path.Status == Enum.PathStatus.Success then
+                for _, point in ipairs(path:GetWaypoints()) do
+                    if near() or not follow(point.Position, point.Action == Enum.PathWaypointAction.Jump) then break end
+                end
+            else
+                follow(dest, false)
+            end
+        end
+        return valid() and near()
     end
-    return finish(valid() and near())
+    restoreSpeed()
+    local ok, arrived = pcall(followRoute)
+    if ticket == route then restoreSpeed() end
+    if not ok then warn("[Walk] Route interrupted", arrived) end
+    return finish(ok and arrived)
 end
 
 -- Aim at ground beside the trunk, even when the model pivot is high up.
@@ -521,7 +556,7 @@ local previous = tradeEnv.EggHubTrade
 local function retryDelay()
     return math.random(Config.TradeRetrySeconds[1], Config.TradeRetrySeconds[2])
 end
-local reuse = Config.AutoTrade and previous and previous.requestVersion == 12 and previous.player == plr
+local reuse = Config.AutoTrade and previous and previous.requestVersion == 13 and previous.player == plr
     and previous.configuredMinimum == Config.MinimumPoints
     and previous.username == Config.MainUsername and previous.connection
     and previous.connection.Connected and previous.remote
@@ -533,9 +568,9 @@ if not reuse and previous and previous.gateListeners then
 end
 local session = reuse and previous or {player = plr, username = Config.MainUsername}
 session.teleportToMain = Config.TeleportToMain
-session.requestVersion = 12
+session.requestVersion = 13
 session.configuredMinimum = Config.MinimumPoints
-session.minimumPoints = math.max(51, tonumber(Config.MinimumPoints) or 51)
+session.minimumPoints = math.max(21, tonumber(Config.MinimumPoints) or 21)
 session.alreadyTraded = Config.AlreadyTraded
 tradeEnv.EggHubTrade = session
 
@@ -557,7 +592,13 @@ local function startTrade(ticket)
     local eggGame = game:GetService("ReplicatedStorage"):WaitForChild("EggGame", 15)
     local remotes = eggGame and eggGame:WaitForChild("Remotes", 15)
     local trade = remotes and remotes:WaitForChild("Trade", 15)
-    if not trade then warn("[Trade] Remote missing") return end
+    if not trade then
+        if eligible() then
+            warn("[Trade] Remote missing, retrying shortly")
+            task.delay(Config.TutorialRetrySeconds, function() startTrade(ticket) end)
+        end
+        return
+    end
     local mainId
     while eligible() and not mainId do
         for _, player in ipairs(players:GetPlayers()) do
@@ -888,6 +929,8 @@ local function waitForTrade()
     while tradeBusy() do task.wait(0.25) end
 end
 
+local startupToken = {}
+tradeEnv.EggHubStartup = startupToken
 local startupDeadline = os.clock() + 60
 local function startupReady()
     if plr:GetAttribute("ClientLoaded") ~= true then return false end
@@ -902,11 +945,15 @@ local function startupReady()
     end
     return false
 end
-while not startupReady() and os.clock() < startupDeadline do task.wait(0.25) end
-if not startupReady() then
-    warn("Startup timed out waiting for client, remotes, or owned plot.")
-    return
+while not startupReady() do
+    if not plr.Parent or tradeEnv.EggHubStartup ~= startupToken then return end
+    if os.clock() >= startupDeadline then
+        warn("[Startup] Still waiting for client, remotes or plot")
+        startupDeadline = math.huge
+    end
+    task.wait(0.5)
 end
+if tradeEnv.EggHubStartup ~= startupToken then return end
 
 -- Send settings only once for this client, including on a non-tutorial join.
 local settingsRemote = game:GetService("ReplicatedStorage").EggGame.Remotes:WaitForChild("Settings", 10)
@@ -1017,38 +1064,30 @@ if Config.IdleChop then
         end
     end)
 end
-if not Config.AutoTutorial then
-    return
+if tradeEnv.EggHubStepListener then tradeEnv.EggHubStepListener:Disconnect() end
+plr:SetAttribute("LocalTutorialRunning", nil)
+if not Config.AutoTutorial then return end
+
+local function ownsTutorial()
+    return tradeEnv.EggHubStartup == startupToken and plr.Parent ~= nil
 end
--- Allow late replication with one delayed check and no idle polling.
-if getStep() == nil then task.wait(5) end
-if getStep() == nil then
-    print("[Tutorial] No active step. Tutorial automation off.")
-    return
+
+-- Reacquire character, plot and prompts on every attempt.
+local function runStep(step, attempt)
+local char = plr.Character
+local hrp = char and char:FindFirstChild("HumanoidRootPart")
+if not hrp then return end
+local function stillCurrent()
+    return ownsTutorial() and getStep() == step and plr.Character == char and hrp.Parent == char
+        and not tradeBusy()
 end
-if plr:GetAttribute("LocalTutorialRunning") then
-    warn("Tutorial already running, skipping duplicate start.")
-    return
-end
-plr:SetAttribute("LocalTutorialRunning", true)
-local stepConnection
-local function runTutorial()
-local char = plr.Character or plr.CharacterAdded:Wait()
-local hrp = char:WaitForChild("HumanoidRootPart")
+if not stillCurrent() then return end
 local Remotes = game:GetService("ReplicatedStorage").EggGame.Remotes
 local VIM = game:GetService("VirtualInputManager")
 local camera = workspace.CurrentCamera
 
 local function wait(sec) task.wait(sec) end
 
--- Independent output from the game's live tutorial attribute.
-local observedStep = getStep()
-print("[GAME STEP] Initial:", tostring(observedStep))
-stepConnection = plr:GetAttributeChangedSignal("TutorialStep"):Connect(function()
-    local current = getStep()
-    print("[GAME STEP] Changed:", tostring(observedStep), "->", tostring(current))
-    observedStep = current
-end)
 
 -- Helper: Auto-detect your plot
 local function getMyPlot()
@@ -1064,7 +1103,7 @@ local function approach(pos, radius)
     local step = getStep()
     waitForTrade()
     return walkTo(pos, radius or 6, function()
-        return plr.Character == char and getStep() == step and not tradeBusy()
+        return ownsTutorial() and plr.Character == char and getStep() == step and not tradeBusy()
     end)
 end
 
@@ -1073,6 +1112,7 @@ local function pressE(holdDuration)
     waitForTrade()
     -- Emulator input and proximity prompts need time to register after moving.
     wait(2)
+    if not stillCurrent() then return false end
     local emulatorHold = math.max((holdDuration or 0) + 1.5, 5)
     VIM:SendKeyEvent(true, Enum.KeyCode.E, false, game)
     wait(emulatorHold)
@@ -1093,12 +1133,17 @@ local function holdPrompt(prompt)
         or (source:IsA("Model") and source:GetPivot().Position)
     if not pos or not approach(pos, math.min(6, prompt.MaxActivationDistance)) then return false end
     wait(2)
-    if not prompt.Parent or not prompt.Enabled or tradeBusy()
+    if not stillCurrent() or not prompt.Parent or not prompt.Enabled
         or (hrp.Position - pos).Magnitude > prompt.MaxActivationDistance then return false end
-    prompt:InputHoldBegin()
-    wait(math.max(prompt.HoldDuration + 2, 5))
-    prompt:InputHoldEnd()
-    wait(2)
+    if attempt % 2 == 0 and prompt.KeyboardKeyCode == Enum.KeyCode.E then
+        print("[Tutorial] Retrying with E")
+        pressE(prompt.HoldDuration)
+    else
+        prompt:InputHoldBegin()
+        wait(math.max(prompt.HoldDuration + 2, 5))
+        if prompt.Parent then prompt:InputHoldEnd() end
+        wait(2)
+    end
     return true
 end
 
@@ -1107,7 +1152,7 @@ local function centerClick(targetPos, approachOffset)
     local offset = approachOffset or Vector3.new(0, 0, 5)
     if not approach(targetPos + Vector3.new(offset.X, 0, offset.Z), 4) then return false end
     
-    -- Aim from the existing camera position without moving the character.
+    if not stillCurrent() then return false end
     camera.CFrame = CFrame.lookAt(camera.CFrame.Position, targetPos)
     
     -- Click center
@@ -1120,8 +1165,6 @@ local function centerClick(targetPos, approachOffset)
     wait(2)
 end
 
-print("=== STARTING MASTER AUTO-COMPLETE ===")
-print("Current Step:", getStep() or "nil")
 
 local myPlot = getMyPlot()
 if not myPlot then print("❌ Plot not found") return end
@@ -1167,28 +1210,24 @@ local function collectMarkedApple()
 
     local stepBefore = getStep()
     local prompt = apple:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if not stillCurrent() then return false end
+    print("  Collecting apple...", attempt)
     if not prompt then
-        warn("Marked apple has no ProximityPrompt.")
+        if attempt % 2 ~= 0 or (hrp.Position - pos).Magnitude > 6 then return false end
+        pressE()
+    elseif not holdPrompt(prompt) then
         return false
     end
-    local deadline = os.clock() + 60
-    local attempt = 0
-    while os.clock() < deadline do
-        attempt += 1
-        print("  Collecting apple... (" .. attempt .. ")")
-        if not holdPrompt(prompt) then break end
-        if getStep() ~= stepBefore or not apple:IsDescendantOf(workspace) then
-            print("✅ Apple pickup confirmed")
-            local nextPosition = Vector3.new(85.427315, 3.096320, -7.482294)
-            if not approach(nextPosition, 5) then
-                warn("Could not walk to the step 3 position.")
-                return false
-            end
-            print("✅ Arrived at step 3 position")
-            return true
+    if getStep() ~= stepBefore or not apple:IsDescendantOf(workspace) then
+        print("✅ Apple pickup confirmed")
+        local nextPosition = Vector3.new(85.427315, 3.096320, -7.482294)
+        if not approach(nextPosition, 5) then
+            warn("Could not walk to the step 3 position.")
+            return false
         end
+        print("✅ Arrived at step 3 position")
+        return true
     end
-    warn("Apple pickup was not confirmed within 60 seconds.")
     return false
 end
 
@@ -1207,29 +1246,10 @@ local function goToTrainingLog()
     return true
 end
 
-local visitedTrain = false
-local attempts = {}
-while true do
-    waitForTrade()
-    local step = getStep()
-    if not step then
-        if visitedTrain then
-            print("=== TUTORIAL COMPLETE ===")
-            print("[GAME STEP] Train -> nil")
-            return true
-        else
-            warn("TutorialStep is nil; cannot verify tutorial progress.")
-        end
-        break
-    end
-    if not knownSteps[step] then
-        warn("Unknown tutorial step: " .. tostring(step))
-        break
-    end
-
-    attempts[step] = (attempts[step] or 0) + 1
-    print("[SCRIPT ACTION]", step, "| [GAME STEP]", tostring(getStep()))
-    print("Tutorial step:", step, "attempt", attempts[step])
+if not knownSteps[step] then
+    warn("[Tutorial] Waiting for a recognized step", step)
+    return
+end
 
 -- ==========================================
 -- 1. CHOP
@@ -1256,24 +1276,24 @@ if step == "Chop" then
         if tree then
             local tPart = (tree:IsA("BasePart") and tree) or tree.PrimaryPart or tree:FindFirstChildWhichIsA("BasePart")
             local function canApproachTree()
-                return plr.Character == char and getStep() == "Chop" and not tradeBusy()
+                return stillCurrent() and getStep() == "Chop"
                     and tree:IsDescendantOf(workspace) and tPart.Parent
             end
             if walkToTree(tree, tPart, hrp, canApproachTree) then
                 local axe = plr.Backpack:FindFirstChild("Axe")
                 if axe then axe.Parent = char; wait(0.5) end
                 local hits = 0
-                while tree:GetAttribute("State") == "Standing" and not tradeBusy() and hits < 15 and getStep() == "Chop" do
+                local stopAt = os.clock() + Config.TutorialRetrySeconds
+                while tree:GetAttribute("State") == "Standing" and stillCurrent() and hits < 15 and os.clock() < stopAt do
                     if getMarkedApple() then
-                        collectMarkedApple()
-                        break
+                        return collectMarkedApple()
                     end
                     hits += 1
                     print("  Swinging Axe... (" .. hits .. ")")
                     if char:FindFirstChild("Axe") then char.Axe:Activate() end
                     wait(1.2)
                 end
-                if getMarkedApple() then collectMarkedApple() end
+                if stillCurrent() and getMarkedApple() then collectMarkedApple() end
             end
         else
             warn("No standing tutorial tree or marked apple found.")
@@ -1397,14 +1417,8 @@ elseif step == "Hatch" then
         end
     end
     if readyEgg then
-        local part = hatchPrompt.Parent
-        if not part:IsA("BasePart") then
-            part = readyEgg.PrimaryPart or readyEgg:FindFirstChildWhichIsA("BasePart", true)
-        end
-        if part then
-            print("  Ready egg:", readyEgg:GetFullName())
-            holdPrompt(hatchPrompt)
-        end
+        print("  Ready egg:", readyEgg:GetFullName())
+        holdPrompt(hatchPrompt)
     else
         warn("No ready, enabled HatchPrompt found on an egg owned by this player.")
     end
@@ -1443,24 +1457,43 @@ elseif step == "Upgrade" then
     wait(2)
 
 elseif step == "Train" then
-    visitedTrain = true
     print("\n=== STEP: Training Log ===")
     goToTrainingLog()
 end
 
-    local nextStep, advanced = waitForStepChange(step, 8)
-    if advanced then
-        print("[CHECKER] Confirmed game transition:", step, "->", tostring(nextStep))
-    else
-        warn("[CHECKER] Game still reports " .. tostring(getStep()) .. "; retrying " .. step)
-        wait(5)
-    end
-end
 end
 
-local ok, result = pcall(runTutorial)
-if stepConnection then stepConnection:Disconnect() end
-plr:SetAttribute("LocalTutorialRunning", nil)
-if not ok then
-    warn("[Tutorial] Stopped with error", result)
+-- Only one attempt may run at a time. Wake on late tutorial steps and respawns.
+local running = false
+local function resumeTutorial()
+    if running or not ownsTutorial() or getStep() == nil then return end
+    running = true
+    plr:SetAttribute("LocalTutorialRunning", true)
+    local last, attempt = nil, 0
+    while ownsTutorial() and getStep() ~= nil do
+        local step = getStep()
+        attempt = step == last and attempt + 1 or 1
+        last = step
+        local due = os.clock() + Config.TutorialRetrySeconds
+        print("[Tutorial]", step, "attempt", attempt)
+        local ok, err = pcall(runStep, step, attempt)
+        if not ok then warn("[Tutorial] Attempt failed", step, err) end
+        -- Allow time for server confirmation even after a long action.
+        due = math.max(due, os.clock() + 1)
+        while ownsTutorial() and getStep() == step and os.clock() < due do
+            task.wait(0.25)
+        end
+    end
+    running = false
+    if ownsTutorial() then
+        plr:SetAttribute("LocalTutorialRunning", nil)
+        if last == "Train" then print("=== TUTORIAL COMPLETE ===") end
+    end
 end
+local observed = getStep()
+tradeEnv.EggHubStepListener = plr:GetAttributeChangedSignal("TutorialStep"):Connect(function()
+    print("[GAME STEP] Changed:", tostring(observed), "->", tostring(getStep()))
+    observed = getStep()
+    resumeTutorial()
+end)
+resumeTutorial()
