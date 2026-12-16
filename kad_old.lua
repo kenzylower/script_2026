@@ -8,6 +8,7 @@ local Config = {
     AntiAFK = true,
     AutoTutorial = true,
     TutorialRetrySeconds = 12, -- Minimum time between attempts on the same step.
+    TutorialEquipDelay = 120, -- Seconds stuck on Feed or PlaceEgg before trying slot 2.
     WalkSpeed = 22, -- Automatic walking only. Set to 0 for the game's normal speed.
     AutoTrade = true, -- Main accepts anyone. Other accounts offer all points and chocolate.
     TradeStartSeconds = {10, 20}, -- Sender delay once the tutorial is clear.
@@ -418,7 +419,7 @@ do
             watchChildren(lobby, function(zones)
                 if zones.Name ~= "TreeZones" then return end
                 watchChildren(zones, function(zone)
-                    if zone.Parent ~= zones or zone.Name:match("^Zone[123456789]$") then return end
+                    if zone.Parent ~= zones or zone.Name:match("^Zone[123]$") then return end
                     if zone.Name:match("^Zone%d+$") then
                         local name = zone.Name
                         zone:Destroy()
@@ -1073,7 +1074,7 @@ local function ownsTutorial()
 end
 
 -- Reacquire character, plot and prompts on every attempt.
-local function runStep(step, attempt)
+local function runStep(step, attempt, progress)
 local char = plr.Character
 local hrp = char and char:FindFirstChild("HumanoidRootPart")
 if not hrp then return end
@@ -1105,6 +1106,49 @@ local function approach(pos, radius)
     return walkTo(pos, radius or 6, function()
         return ownsTutorial() and plr.Character == char and getStep() == step and not tradeBusy()
     end)
+end
+
+-- Only the assigned tutorial tree and the owned incubator use this shortcut.
+local function teleportOnce(model, center, offset)
+    if progress.approached or not stillCurrent() or hrp.Anchored then return end
+    local delta = hrp.Position - center
+    local flat = Vector3.new(delta.X, 0, delta.Z)
+    if flat.Magnitude <= offset + 1 and math.abs(delta.Y) <= 6 then
+        progress.approached = true
+        return
+    end
+    local front = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(1, 0, 0)
+    local side = Vector3.new(-front.Z, 0, front.X)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {model, char}
+    params.RespectCanCollide = true
+    for _, dir in ipairs({front, side, -side, -front}) do
+        local spot = center + dir * offset
+        local floor = workspace:Raycast(spot + Vector3.new(0, 5, 0), Vector3.new(0, -100, 0), params)
+        if floor and floor.Normal.Y > 0.5 then
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            local height = math.max(3, hrp.Size.Y / 2 + (hum and hum.HipHeight or 0))
+            local pos = floor.Position + Vector3.new(0, height, 0)
+            progress.approached = true
+            hrp.CFrame = CFrame.lookAt(pos, pos - dir)
+            wait(0.5)
+            return
+        end
+    end
+end
+
+local function retrySlotTwo(item)
+    if attempt < 2 or not stillCurrent() or os.clock() < progress.equipAt then return end
+    local tool = char:FindFirstChildOfClass("Tool")
+    if tool and tool.Name:lower():find(item, 1, true) then return end
+    if game:GetService("UserInputService"):GetFocusedTextBox() then return end
+    progress.equipAt = os.clock() + Config.TutorialEquipDelay
+    print("[Tutorial] Trying slot 2 for", step)
+    VIM:SendKeyEvent(true, Enum.KeyCode.Two, false, game)
+    wait(0.15)
+    VIM:SendKeyEvent(false, Enum.KeyCode.Two, false, game)
+    wait(0.75)
 end
 
 -- Helper: Press E Virtually
@@ -1279,6 +1323,12 @@ if step == "Chop" then
                 return stillCurrent() and getStep() == "Chop"
                     and tree:IsDescendantOf(workspace) and tPart.Parent
             end
+            if typeof(tutorialTree) == "Vector3" and canApproachTree() then
+                local trunk = tree:FindFirstChild("Trunk", true)
+                local center = trunk and trunk:IsA("BasePart") and trunk.Position or tPart.Position
+                teleportOnce(tree, center, math.min(Config.TreeOffset, Config.ChopRange))
+            end
+            if getMarkedApple() and stillCurrent() then return collectMarkedApple() end
             if walkToTree(tree, tPart, hrp, canApproachTree) then
                 local axe = plr.Backpack:FindFirstChild("Axe")
                 if axe then axe.Parent = char; wait(0.5) end
@@ -1333,6 +1383,9 @@ elseif step == "Feed" then
     local incubator = myPlot:FindFirstChild("Incubator1", true)
     if incubator then
         local primary = (incubator:IsA("BasePart") and incubator) or incubator.PrimaryPart or incubator:FindFirstChildWhichIsA("BasePart")
+        if primary then teleportOnce(incubator, primary.Position, 4) end
+        retrySlotTwo("apple")
+        if not stillCurrent() then return end
         local feedPrompt
         for _, item in ipairs(incubator:GetDescendants()) do
             if item:IsA("ProximityPrompt") and item.Enabled
@@ -1379,6 +1432,8 @@ elseif step == "PlaceEgg" then
         })
         wait(0.5)
         
+        retrySlotTwo("egg")
+        if not stillCurrent() then return end
         -- Use the actual Plate surface. A raycast that excludes myPlot can
         -- hit the ground below the plate and place outside the egg row.
         for col = 1, 4 do
@@ -1469,14 +1524,17 @@ local function resumeTutorial()
     if running or not ownsTutorial() or getStep() == nil then return end
     running = true
     plr:SetAttribute("LocalTutorialRunning", true)
-    local last, attempt = nil, 0
+    local last, attempt, progress = nil, 0, nil
     while ownsTutorial() and getStep() ~= nil do
         local step = getStep()
+        if step ~= last then
+            progress = {approached = false, equipAt = os.clock() + Config.TutorialEquipDelay}
+        end
         attempt = step == last and attempt + 1 or 1
         last = step
         local due = os.clock() + Config.TutorialRetrySeconds
         print("[Tutorial]", step, "attempt", attempt)
-        local ok, err = pcall(runStep, step, attempt)
+        local ok, err = pcall(runStep, step, attempt, progress)
         if not ok then warn("[Tutorial] Attempt failed", step, err) end
         -- Allow time for server confirmation even after a long action.
         due = math.max(due, os.clock() + 1)
