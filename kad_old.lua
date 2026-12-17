@@ -1,6 +1,8 @@
 local Config = {
     ShowPoints = true,
     ServerHopAfterHarvest = true, -- Any TimePoints decrease on a non-main account.
+    HarvestWebhook = "https://discord.com/api/webhooks/1568681241304113233/h-_gczi0ItwuGaP3epPEm-LcFLtAfIWcQp1HXPK_7sU-nmveLFHBRLM6roNYdPKhrSfS", -- Optional private EggHubWebhook.txt in the executor workspace.
+    HideAntiAFKBanner = true,
     PointsDisplaySeconds = 0, -- Keep visible when resizing. Set to 15 for startup only.
     IdleChop = true, -- Random standing trees in Zones 1 through 3.
     TreeOffset = 3.5, -- Horizontal distance in studs from the trunk center.
@@ -45,7 +47,11 @@ if not plr then
     return
 end
 
--- Monitor independently of the trade remote, request minimum, and temporary HUD.
+local function leavingAfterHarvest()
+    return Config.ServerHopAfterHarvest and plr.Name:lower() ~= Config.MainUsername:lower()
+        and plr:GetAttribute("EggHubPendingHop") == game.JobId
+end
+
 do
     local env = type(getgenv) == "function" and getgenv() or _G
     local old = env.EggHubHarvest
@@ -56,84 +62,125 @@ do
         and plr.Name:lower() ~= main:lower() then
         local previous = tonumber(plr:GetAttribute("TimePoints"))
         local listener
-        local hopping = false
+        local origin = game.JobId
+        local http = game:GetService("HttpService")
+        local service = game:GetService("TeleportService")
         local function active()
             return env.EggHubHarvest == listener and plr.Parent ~= nil
+                and game.JobId == origin and leavingAfterHarvest()
+        end
+        local function notify(reason)
+            if not active() or plr:GetAttribute("EggHubHopAlert") == origin then return end
+            local url = Config.HarvestWebhook
+            if url == "" and type(readfile) == "function" then
+                local ok, value = pcall(readfile, "EggHubWebhook.txt")
+                if ok and type(value) == "string" then url = value:match("^%s*(.-)%s*$") end
+            end
+            if not url:match("^https://discord%.com/api/webhooks/%d+/[%w_%-]+$") then return end
+            local send = request or http_request or (syn and syn.request)
+            if type(send) ~= "function" then warn("[Harvest] Discord HTTP unavailable") return end
+            plr:SetAttribute("EggHubHopAlert", origin)
+            local ok, response = pcall(send, {
+                Url = url, Method = "POST", Headers = {["Content-Type"] = "application/json"},
+                Body = http:JSONEncode({content = string.format(
+                    "Harvest alert | %s is still in the original server after 3 checks. %s. Retrying.",
+                    plr.Name, reason)})
+            })
+            local status = ok and type(response) == "table" and tonumber(response.StatusCode)
+            if not status or status < 200 or status >= 300 then
+                warn("[Harvest] Discord alert failed", status or "request error")
+            end
+        end
+
+        local base = "https://games.roblox.com/v1/games/" .. game.PlaceId
+            .. "/servers/Public?sortOrder=Asc&limit=100"
+        local cursor, tried = nil, {}
+        local function findServer()
+            local total, same, full, invalid, recent = 0, 0, 0, 0, 0
+            for page = 1, 3 do
+                if not active() then return end
+                local url = base .. (cursor and "&cursor=" .. http:UrlEncode(cursor) or "")
+                local ok, result = pcall(function()
+                    return http:JSONDecode(game:HttpGet(url, true))
+                end)
+                if not ok or type(result) ~= "table" or type(result.data) ~= "table" then
+                    cursor = nil
+                    return nil, ok and "Server list missing data" or "HTTP or JSON lookup failed"
+                end
+                local choices = {}
+                for _, server in ipairs(result.data) do
+                    total = total + 1
+                    local id = server.id
+                    local used, capacity = tonumber(server.playing), tonumber(server.maxPlayers)
+                    if type(id) ~= "string" or id == "" or not used or not capacity then
+                        invalid = invalid + 1
+                    elseif id == origin then
+                        same = same + 1
+                    elseif used >= capacity then
+                        full = full + 1
+                    elseif tried[id] and os.clock() < tried[id] then
+                        recent = recent + 1
+                    else
+                        table.insert(choices, id)
+                    end
+                end
+                cursor = type(result.nextPageCursor) == "string" and result.nextPageCursor ~= ""
+                    and result.nextPageCursor or nil
+                if #choices > 0 then return choices[math.random(#choices)] end
+                if not cursor then break end
+            end
+            return nil, string.format("No destination (listed %d, current %d, full %d, invalid %d, recent %d)",
+                total, same, full, invalid, recent)
+        end
+
+        local function transfer(id)
+            tried[id] = os.clock() + 45
+            local failure
+            local connection = service.TeleportInitFailed:Connect(function(player, result, _, place)
+                if player == plr and place == game.PlaceId then failure = tostring(result) end
+            end)
+            print("[Harvest] Joining another server")
+            local sent = pcall(function()
+                service:TeleportToPlaceInstance(game.PlaceId, id, plr)
+            end)
+            local deadline = os.clock() + 30
+            while sent and not failure and active() and os.clock() < deadline do task.wait(0.5) end
+            connection:Disconnect()
+            return failure or (sent and "Still here after 30s" or "Transfer request failed")
         end
         local function hop()
-            local http = game:GetService("HttpService")
-            local service = game:GetService("TeleportService")
-            local url = "https://games.roblox.com/v1/games/" .. game.PlaceId
-                .. "/servers/Public?sortOrder=Asc&excludeFullGames=true&limit=100"
-            local tried = {}
-            for attempt = 1, 3 do
-                if not active() then return end
-                local ok, servers = pcall(function()
-                    return http:JSONDecode(game:HttpGet(url, true)).data
+            local round = 0
+            while active() do
+                round = round + 1
+                local ok, reason = pcall(function()
+                    local id, why = findServer()
+                    if not id or not active() then return why end
+                    return transfer(id)
                 end)
-                local choices = {}
-                if ok and type(servers) == "table" then
-                    for _, server in ipairs(servers) do
-                        local id = server.id
-                        if type(id) == "string" and id ~= "" and id ~= game.JobId
-                            and not tried[id] and tonumber(server.playing) and tonumber(server.maxPlayers)
-                            and tonumber(server.playing) < tonumber(server.maxPlayers) then
-                            table.insert(choices, id)
-                        end
-                    end
-                end
                 if not active() then return end
-                if #choices == 0 then
-                    warn("[Harvest]", ok and "No other available server" or "Server lookup failed", attempt)
-                else
-                    local id = choices[math.random(#choices)]
-                    tried[id] = true
-                    local failed
-                    local connection = service.TeleportInitFailed:Connect(function(player, result, message, place, options)
-                        if player == plr and place == game.PlaceId
-                            and (not options or options.ServerInstanceId == "" or options.ServerInstanceId == id) then
-                            failed = message or tostring(result)
-                        end
-                    end)
-                    print("[Harvest] Joining another server, attempt", attempt)
-                    local sent, err = pcall(function()
-                        service:TeleportToPlaceInstance(game.PlaceId, id, plr)
-                    end)
-                    local deadline = os.clock() + 20
-                    while sent and not failed and active() and os.clock() < deadline do
-                        task.wait(0.25)
-                    end
-                    connection:Disconnect()
-                    if not active() then return end
-                    if sent and not failed then
-                        warn("[Harvest] Transfer unconfirmed. Stopping retries to avoid duplicate transfers.")
-                        return
-                    end
-                    warn("[Harvest] Transfer failed", failed or err)
-                end
-                if attempt < 3 then task.wait(5) end
+                if not ok then reason = "Unexpected server hop error" end
+                local delay = math.min(60, 5 * 2 ^ math.min(round - 1, 4)) + math.random(0, 4)
+                warn("[Harvest] Check", round, reason, "retry in", delay, "seconds")
+                if round == 3 then task.spawn(notify, reason) end
+                task.wait(delay)
             end
-            warn("[Harvest] No transfer succeeded. Staying in this server.")
         end
         listener = plr:GetAttributeChangedSignal("TimePoints"):Connect(function()
             local balance = tonumber(plr:GetAttribute("TimePoints"))
             if not balance or env.EggHubHarvest ~= listener then return end
             local before = previous
             previous = balance
-            if hopping or not before or balance >= before then return end
-            hopping = true
-            local message = string.format("TimePoints decreased: %d -> %d", before, balance)
-            print("[Harvest]", message, "Server hopping in 2 seconds")
-            -- Allow the trade handler to save its completion marker first.
-            task.delay(2, function()
-                if not active() then return end
-                local ok, err = pcall(hop)
-                hopping = false
-                if not ok then warn("[Harvest] Server hop failed", err) end
-            end)
+            if leavingAfterHarvest() or not before or balance >= before then return end
+            plr:SetAttribute("EggHubPendingHop", origin)
+            print("[Harvest] Points decreased", before, "->", balance, "server hopping in 2 seconds")
+            task.delay(2, hop)
         end)
         env.EggHubHarvest = listener
-        print("[Harvest] Watching TimePoints", previous or "waiting for balance")
+        if leavingAfterHarvest() then
+            task.delay(2, hop)
+        else
+            print("[Harvest] Watching TimePoints", previous or "waiting for balance")
+        end
     end
 end
 
@@ -184,6 +231,8 @@ task.spawn(function()
     end
     local title = label("Title", "POINTS", 0.075, 0.15, border.Color)
     local count = label("TimePoints", "...", 0.24, 0.5, Color3.fromRGB(255, 225, 76))
+    local chocTitle = label("ChocolateTitle", "CHOCO", 0.16, 0.17, Color3.fromRGB(242, 174, 126))
+    local chocolate = label("Chocolate", "...", 0.36, 0.3, Color3.fromRGB(255, 222, 190))
     local account = label("Account", "@" .. plr.Name, 0.79, 0.13, Color3.fromRGB(241, 245, 255))
     gui.Parent = playerGui
     local function layout()
@@ -192,13 +241,21 @@ task.spawn(function()
         title.Visible = not compact
         account.Visible = not compact
         if compact then
-            panel.Size = UDim2.fromOffset(math.clamp(size.X - 4, 1, 96), math.clamp(size.Y - 4, 1, 38))
-            count.Position = UDim2.fromScale(0.04, 0.05)
-            count.Size = UDim2.fromScale(0.92, 0.9)
+            panel.Size = UDim2.fromOffset(math.clamp(size.X - 4, 1, 132), math.clamp(size.Y - 4, 1, 38))
+            count.Position = UDim2.fromScale(0.02, 0.05)
+            count.Size = UDim2.fromScale(0.62, 0.9)
+            chocTitle.Position = UDim2.fromScale(0.66, 0.1)
+            chocTitle.Size = UDim2.fromScale(0.32, 0.29)
+            chocolate.Position = UDim2.fromScale(0.66, 0.41)
+            chocolate.Size = UDim2.fromScale(0.32, 0.49)
         else
             panel.Size = UDim2.fromOffset(math.clamp(size.X * 0.32, 132, 360), math.clamp(size.Y * 0.38, 96, 246))
             count.Position = UDim2.fromScale(0.05, 0.24)
-            count.Size = UDim2.fromScale(0.9, 0.5)
+            count.Size = UDim2.fromScale(0.9, 0.34)
+            chocTitle.Position = UDim2.fromScale(0.2, 0.61)
+            chocTitle.Size = UDim2.fromScale(0.32, 0.13)
+            chocolate.Position = UDim2.fromScale(0.53, 0.59)
+            chocolate.Size = UDim2.fromScale(0.27, 0.17)
         end
     end
     gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(layout)
@@ -209,6 +266,7 @@ task.spawn(function()
         if not gui.Parent then return end
         local balance = tonumber(plr:GetAttribute("TimePoints"))
         count.Text = balance and tostring(balance) or "..."
+        chocolate.Text = tostring(plr:GetAttribute("Chocolate") or "...")
         if balance and not started then
             started = true
             if Config.PointsDisplaySeconds > 0 then
@@ -227,16 +285,60 @@ task.spawn(function()
         count.TextColor3 = finished and Color3.fromRGB(255, 225, 76) or Color3.fromRGB(255, 55, 55)
     end
     local listener = plr:GetAttributeChangedSignal("TimePoints"):Connect(refresh)
+    local chocolateListener = plr:GetAttributeChangedSignal("Chocolate"):Connect(refresh)
     local stepListener = plr:GetAttributeChangedSignal("TutorialStep"):Connect(updateColor)
     local loadListener = plr:GetAttributeChangedSignal("ClientLoaded"):Connect(updateColor)
     gui.Destroying:Connect(function()
         listener:Disconnect()
+        chocolateListener:Disconnect()
         stepListener:Disconnect()
         loadListener:Disconnect()
     end)
     updateColor()
     refresh()
 end)
+
+-- Hide just the loader's status panel, leaving its idle connection running.
+if Config.HideAntiAFKBanner then
+    local env = type(getgenv) == "function" and getgenv() or _G
+    for _, connection in ipairs(env.EggHubBannerWatch or {}) do connection:Disconnect() end
+    local connections, roots = {}, {}
+    env.EggHubBannerWatch = connections
+    local function hideBanner(item)
+        if not item.Parent then return end
+        local text = item.Text:lower():gsub("<.->", ""):gsub("[^%w]", "")
+        if not text:find("antiafk", 1, true) or not text:find("hassan", 1, true) then return end
+        local panel = item
+        while panel.Parent and panel.Parent:IsA("GuiObject") do
+            local parent = panel.Parent
+            if parent.AbsoluteSize.Y > 100 or parent.Size.Y.Scale >= 0.95 then break end
+            panel = parent
+        end
+        if panel.Visible then
+            panel.Visible = false
+            table.insert(connections, panel:GetPropertyChangedSignal("Visible"):Connect(function()
+                if panel.Visible then panel.Visible = false end
+            end))
+        end
+    end
+    local function inspect(item)
+        if item:IsA("TextLabel") or item:IsA("TextButton") then
+            task.defer(function() pcall(hideBanner, item) end)
+            task.delay(1, function() pcall(hideBanner, item) end)
+        end
+    end
+    local function watch(root)
+        if not root or roots[root] then return end
+        roots[root] = true
+        table.insert(connections, root.DescendantAdded:Connect(inspect))
+        for _, item in ipairs(root:GetDescendants()) do
+            if item:IsA("TextLabel") or item:IsA("TextButton") then pcall(hideBanner, item) end
+        end
+    end
+    pcall(watch, playerGui)
+    pcall(function() watch(game:GetService("CoreGui")) end)
+    if type(gethui) == "function" then pcall(function() watch(gethui()) end) end
+end
 
 -- External loader only. A failed download must not interrupt startup.
 if Config.AntiAFK and not plr:GetAttribute("LocalPasteAntiAFK") then
@@ -419,7 +521,7 @@ do
             watchChildren(lobby, function(zones)
                 if zones.Name ~= "TreeZones" then return end
                 watchChildren(zones, function(zone)
-                    if zone.Parent ~= zones or zone.Name:match("^Zone[123456789]$") then return end
+                    if zone.Parent ~= zones or zone.Name:match("^Zone[123]$") then return end
                     if zone.Name:match("^Zone%d+$") then
                         local name = zone.Name
                         zone:Destroy()
@@ -557,7 +659,7 @@ local previous = tradeEnv.EggHubTrade
 local function retryDelay()
     return math.random(Config.TradeRetrySeconds[1], Config.TradeRetrySeconds[2])
 end
-local reuse = Config.AutoTrade and previous and previous.requestVersion == 13 and previous.player == plr
+local reuse = Config.AutoTrade and previous and previous.requestVersion == 14 and previous.player == plr
     and previous.configuredMinimum == Config.MinimumPoints
     and previous.username == Config.MainUsername and previous.connection
     and previous.connection.Connected and previous.remote
@@ -569,7 +671,7 @@ if not reuse and previous and previous.gateListeners then
 end
 local session = reuse and previous or {player = plr, username = Config.MainUsername}
 session.teleportToMain = Config.TeleportToMain
-session.requestVersion = 13
+session.requestVersion = 14
 session.configuredMinimum = Config.MinimumPoints
 session.minimumPoints = math.max(21, tonumber(Config.MinimumPoints) or 21)
 session.alreadyTraded = Config.AlreadyTraded
@@ -587,7 +689,7 @@ local function startTrade(ticket)
         return tradeEnv.EggHubTrade == session and Config.AutoTrade == true
             and session.ticket == ticket and tutorialClear()
     end
-    if not eligible() then return end
+    if not eligible() or leavingAfterHarvest() then return end
     local players = game:GetService("Players")
     local loadedAt = os.clock()
     local eggGame = game:GetService("ReplicatedStorage"):WaitForChild("EggGame", 15)
@@ -658,7 +760,7 @@ local function startTrade(ticket)
     local current
     local retryPending = false
     local function scheduleRetry()
-        if receiver or retryPending or not active() or plr:GetAttribute(statusKey) then return end
+        if receiver or retryPending or leavingAfterHarvest() or not active() or plr:GetAttribute(statusKey) then return end
         retryPending = true
         local delay = retryDelay()
         task.delay(delay, function()
@@ -675,6 +777,7 @@ local function startTrade(ticket)
         end
     end
     local function enoughPoints()
+        if leavingAfterHarvest() then return false end
         local points = tonumber(plr:GetAttribute("TimePoints"))
         if points and points >= session.minimumPoints then
             stopWaitingForPoints()
@@ -817,6 +920,7 @@ local function startTrade(ticket)
     else
         local approachKey = "EggHubApproached_" .. tostring(mainId)
         function session.request()
+            if leavingAfterHarvest() then return end
             if not active() or session.walking or session.inTrade or session.stopped or plr:GetAttribute(statusKey) then return end
             if alreadyTraded(plr.UserId) then
                 session.connection:Disconnect()
@@ -995,7 +1099,7 @@ end
 local idleToken = {}
 tradeEnv.EggHubIdle = idleToken
 local function canChopIdle()
-    return tradeEnv.EggHubIdle == idleToken and plr.Parent and getStep() == nil
+    return tradeEnv.EggHubIdle == idleToken and plr.Parent and getStep() == nil and not leavingAfterHarvest()
         and not plr:GetAttribute("LocalTutorialRunning") and not tradeBusy()
 end
 
