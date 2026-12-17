@@ -15,7 +15,7 @@ local Config = {
     AutoTrade = true, -- Main accepts anyone. Other accounts offer all points and chocolate.
     TradeStartSeconds = {10, 20}, -- Sender delay once the tutorial is clear.
     MinimumPoints = 21, -- Trial threshold.
-    MainUsername = "GursbPj",
+    MainUsername = "GurbPj",
     -- Optional past trades from before this version, keyed by sender ID.
     -- Example entry inside the braces: [123456789] = true,
     AlreadyTraded = {},
