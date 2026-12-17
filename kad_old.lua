@@ -4,7 +4,7 @@ local Config = {
     HarvestWebhook = "https://discord.com/api/webhooks/1568681241304113233/h-_gczi0ItwuGaP3epPEm-LcFLtAfIWcQp1HXPK_7sU-nmveLFHBRLM6roNYdPKhrSfS", -- Optional private EggHubWebhook.txt in the executor workspace.
     HideAntiAFKBanner = true,
     PointsDisplaySeconds = 0, -- Keep visible when resizing. Set to 15 for startup only.
-    IdleChop = true, -- Random standing trees in Zones 1 through 3.
+    IdleChop = true, -- Prioritize Drip in Zones 1-9, then random trees in Zones 1-3.
     TreeOffset = 3.5, -- Horizontal distance in studs from the trunk center.
     ChopRange = 5, -- Start swinging anywhere within this horizontal distance.
     AntiAFK = false,
@@ -505,7 +505,7 @@ do
     end
 end
 
--- Preserve the three farming zones on initial load and when zones reappear.
+-- Preserve the nine farming zones on initial load and when zones reappear.
 do
     local function watchChildren(parent, callback)
         parent.ChildAdded:Connect(callback)
@@ -521,7 +521,7 @@ do
             watchChildren(lobby, function(zones)
                 if zones.Name ~= "TreeZones" then return end
                 watchChildren(zones, function(zone)
-                    if zone.Parent ~= zones or zone.Name:match("^Zone[123]$") then return end
+                    if zone.Parent ~= zones or zone.Name:match("^Zone[123456789]$") then return end
                     if zone.Name:match("^Zone%d+$") then
                         local name = zone.Name
                         zone:Destroy()
@@ -563,26 +563,72 @@ local function walkTo(goal, radius, allowed, inRange)
         if inRange then return inRange() end
         return (root.Position - goal).Magnitude <= radius
     end
-    local function follow(pos, jump)
+    local function follow(pos, jump, tolerance)
         if not valid() then return false end
+        local function reached()
+            if near() then return true end
+            local d = root.Position - pos
+            return math.abs(d.Y) < 5 and d.X*d.X + d.Z*d.Z <= tolerance*tolerance
+        end
+        -- Skip the path origin before issuing any movement command.
+        if not jump and reached() then return true end
         if jump then hum.Jump = true end
         hum:MoveTo(pos)
-        local deadline = os.clock() + 7
+        local renew = os.clock() + 4
+        local deadline = os.clock() + 7 + (pos - root.Position).Magnitude / math.max(hum.WalkSpeed, 1)
         local lastPosition, lastProgress = root.Position, os.clock()
         repeat
             if not valid() then return false end
-            local d = root.Position - pos
-            if near() or (Vector3.new(d.X, 0, d.Z).Magnitude <= (inRange and 1 or 1.8) and math.abs(d.Y) < 5) then
-                return true
+            if reached() then return true end
+            if os.clock() >= renew then
+                hum:MoveTo(pos)
+                renew = os.clock() + 4
             end
             if (root.Position - lastPosition).Magnitude >= 0.5 then
                 lastPosition, lastProgress = root.Position, os.clock()
             elseif os.clock() - lastProgress >= (inRange and 1.5 or 3) then
                 return false
             end
-            task.wait(0.1)
+            task.wait()
         until os.clock() >= deadline
         return false
+    end
+    local function followPath(points)
+        local jumpAction = Enum.PathWaypointAction.Jump
+        local i = 1
+        while i <= #points do
+            if not valid() or near() then return end
+            local point = points[i]
+            local jump = point.Action == jumpAction
+            -- Coalesce straight segments only. Preserve bends, slopes and jumps.
+            if i > 1 and not jump then
+                local start = points[i - 1].Position
+                local first = point.Position - start
+                if first.Magnitude > 0.01 then
+                    local direction = first.Unit
+                    while i < #points and points[i + 1].Action ~= jumpAction do
+                        local delta = points[i + 1].Position - start
+                        if delta:Dot(direction) <= (point.Position - start).Magnitude
+                            or delta:Cross(direction).Magnitude > 0.35 then break end
+                        i = i + 1
+                        point = points[i]
+                    end
+                end
+            end
+            local tolerance = 1
+            if i < #points and not jump and points[i + 1].Action ~= jumpAction then
+                tolerance = 2
+                if i > 1 then
+                    local incoming = point.Position - points[i - 1].Position
+                    local outgoing = points[i + 1].Position - point.Position
+                    if incoming:Dot(outgoing) > 0.85 * incoming.Magnitude * outgoing.Magnitude then
+                        tolerance = 3
+                    end
+                end
+            end
+            if not follow(point.Position, jump, tolerance) then return end
+            i = i + 1
+        end
     end
     local function followRoute()
         if Config.WalkSpeed > hum.WalkSpeed and hum.WalkSpeed > 0 and valid() and not near() then
@@ -598,15 +644,13 @@ local function walkTo(goal, radius, allowed, inRange)
             if attempt == 2 then side = Vector3.new(-side.Z, 0, side.X) end
             if attempt == 3 then side = Vector3.new(side.Z, 0, -side.X) end
             local dest = inRange and goal or goal + side * math.min(3, radius * 0.5)
-            local path = paths:CreatePath({AgentCanJump = true, WaypointSpacing = 4})
+            local path = paths:CreatePath({AgentCanJump = true, WaypointSpacing = 8})
             local ok = pcall(function() path:ComputeAsync(root.Position, dest) end)
             if not valid() then break end
             if ok and path.Status == Enum.PathStatus.Success then
-                for _, point in ipairs(path:GetWaypoints()) do
-                    if near() or not follow(point.Position, point.Action == Enum.PathWaypointAction.Jump) then break end
-                end
+                followPath(path:GetWaypoints())
             else
-                follow(dest, false)
+                follow(dest, false, 1)
             end
         end
         return valid() and near()
@@ -1103,10 +1147,171 @@ local function canChopIdle()
         and not plr:GetAttribute("LocalTutorialRunning") and not tradeBusy()
 end
 
-local function pickIdleTree()
+-- Only the idle worker uses the Drip list. Rebuild it at :00:10, :05:10, etc.
+local dripTargets = {}
+local scannedSlot, scannedZones
+local pendingTrees = {}
+local retryAfter = setmetatable({}, {__mode = "k"})
+if tradeEnv.EggHubDripAdded then
+    tradeEnv.EggHubDripAdded:Disconnect()
+    tradeEnv.EggHubDripAdded = nil
+end
+local function containsDrip(value)
+    return type(value) == "string" and value:lower():find("drip", 1, true) ~= nil
+end
+
+local function dripMarker(obj)
+    if (obj:IsA("ParticleEmitter") or obj:IsA("Beam") or obj:IsA("Trail")) and not obj.Enabled then
+        return false
+    end
+    if containsDrip(obj.Name) then return true end
+    for _, tag in ipairs(obj:GetTags()) do
+        if containsDrip(tag) then return true end
+    end
+    for key, value in pairs(obj:GetAttributes()) do
+        if containsDrip(value) or (containsDrip(key) and value ~= false and value ~= 0
+            and value ~= "" and tostring(value):lower() ~= "false") then return true end
+    end
+    if obj:IsA("StringValue") then return containsDrip(obj.Value) end
+    return (obj:IsA("TextLabel") or obj:IsA("TextButton")) and containsDrip(obj.Text)
+end
+
+local function findDrip(tree)
+    if dripMarker(tree) then return tree end
+    for _, obj in ipairs(tree:GetDescendants()) do
+        if dripMarker(obj) then return obj end
+    end
+end
+
+local function dripEntry(tree, zone, n)
+    if tree:GetAttribute("State") ~= "Standing" or tree:GetAttribute("Health") == 0 then return end
+    local source = findDrip(tree)
+    if source then
+        return {tree = tree, source = source, zone = zone, rank = n}
+    end
+end
+
+local function scanDripTrees(zones)
+    local found = {}
+    for n = 1, 9 do
+        local zone = zones:FindFirstChild("Zone" .. n)
+        local trees = zone and zone:FindFirstChild("Trees")
+        if trees then
+            for _, tree in ipairs(trees:GetChildren()) do
+                local entry = dripEntry(tree, zone, n)
+                if entry then table.insert(found, entry) end
+            end
+        end
+    end
+    return found
+end
+
+-- Catch newly loaded Drip effects between scheduled scans without polling every tree.
+local function watchDripAdditions(zones)
+    if scannedZones == zones then return end
+    if tradeEnv.EggHubDripAdded then tradeEnv.EggHubDripAdded:Disconnect() end
+    tradeEnv.EggHubDripAdded = zones.DescendantAdded:Connect(function(obj)
+        if tradeEnv.EggHubIdle ~= idleToken then return end
+        local tree = obj
+        while tree and tree ~= zones do
+            local folder = tree.Parent
+            if folder and folder.Name == "Trees" and folder.Parent and folder.Parent.Parent == zones then
+                local n = tonumber(folder.Parent.Name:match("^Zone([1-9])$"))
+                if n and tree:GetAttribute("State") == "Standing" and tree:GetAttribute("Health") ~= 0
+                    and (dripMarker(obj) or (obj == tree and findDrip(tree))) then
+                    pendingTrees[tree] = n
+                end
+                return
+            end
+            tree = folder
+        end
+    end)
+    scannedZones = zones
+end
+
+local function refreshDripTargets()
+    if tradeEnv.EggHubIdle ~= idleToken or not plr.Parent or leavingAfterHarvest() then return end
     local lobby = workspace:FindFirstChild("Lobby")
     local zones = lobby and lobby:FindFirstChild("TreeZones")
-    if not zones then return end
+    local now = os.time()
+    local delay = 300 - ((now - 10) % 300)
+    scannedSlot = nil
+    if now % 300 >= 10 then
+        if zones then
+            watchDripAdditions(zones)
+            local ok, result = pcall(scanDripTrees, zones)
+            if ok then
+                dripTargets = result
+                pendingTrees = {}
+                scannedSlot = math.floor(now / 300)
+                print("[Drip] Zones 1-9, standing matches", #result)
+            else
+                warn("[Drip] Scan failed", result)
+                delay = math.min(delay, 10)
+            end
+        else
+            delay = math.min(delay, 5)
+        end
+    end
+    task.delay(delay, refreshDripTargets)
+end
+
+local function scanReady()
+    local now = os.time()
+    return now % 300 >= 10 and scannedSlot == math.floor(now / 300)
+end
+
+local function preferredDrip(zones, root)
+    local hadTargets = #dripTargets > 0
+    for tree, rank in pairs(pendingTrees) do
+        local zone = zones:FindFirstChild("Zone" .. rank)
+        if zone and tree.Parent and tree.Parent.Parent == zone then
+            local added = dripEntry(tree, zone, rank)
+            if added then
+                for i = #dripTargets, 1, -1 do
+                    if dripTargets[i].tree == tree then table.remove(dripTargets, i) end
+                end
+                table.insert(dripTargets, added)
+            end
+        end
+        pendingTrees[tree] = nil
+    end
+    local best, bestPart, distance = nil, nil, math.huge
+    for i = #dripTargets, 1, -1 do
+        local item = dripTargets[i]
+        local tree, source = item.tree, item.source
+        if item.zone.Parent ~= zones or not tree:IsDescendantOf(item.zone)
+            or tree:GetAttribute("State") ~= "Standing" or tree:GetAttribute("Health") == 0
+            or (source ~= tree and not source:IsDescendantOf(tree)) or not dripMarker(source) then
+            table.remove(dripTargets, i)
+        elseif os.clock() >= (retryAfter[tree] or 0) then
+            local part = tree:IsA("BasePart") and tree or (tree:IsA("Model") and tree.PrimaryPart)
+                or tree:FindFirstChildWhichIsA("BasePart", true)
+            if part then
+                local d = (root.Position - part.Position).Magnitude
+                if not best or item.rank < best.rank or (item.rank == best.rank and d < distance) then
+                    best, bestPart, distance = item, part, d
+                end
+            end
+        end
+    end
+    if best then return best.tree, bestPart, best end
+    -- Confirm the last marked tree is gone before switching to ordinary trees.
+    if hadTargets and #dripTargets == 0 then dripTargets = scanDripTrees(zones) end
+end
+
+local function pickIdleTree(root)
+    local lobby = workspace:FindFirstChild("Lobby")
+    local zones = lobby and lobby:FindFirstChild("TreeZones")
+    if not zones or not scanReady() then return end
+    if scannedZones ~= zones then
+        dripTargets = scanDripTrees(zones)
+        watchDripAdditions(zones)
+    end
+    local priority, targetPart, entry = preferredDrip(zones, root)
+    if priority then return priority, targetPart, entry end
+    -- Cooling down or waiting for a part still counts as pending Drip work.
+    if #dripTargets > 0 or next(pendingTrees) then return end
     local choices = {1, 2, 3}
     while #choices > 0 do
         local n = table.remove(choices, math.random(#choices))
@@ -1133,21 +1338,31 @@ end
 if Config.IdleChop and plr.Name:lower() ~= Config.MainUsername:lower() then
     task.spawn(function()
         task.wait(5)
+        refreshDripTargets()
         local function chopOne()
             local char = plr.Character
             local root = char and char:FindFirstChild("HumanoidRootPart")
             local backpack = plr:FindFirstChild("Backpack")
             local axe = char and (char:FindFirstChild("Axe") or (backpack and backpack:FindFirstChild("Axe")))
             if not root or root.Anchored or not axe or not axe:IsA("Tool") then return end
-            local tree, part = pickIdleTree()
+            local tree, part, entry = pickIdleTree(root)
             if not tree then return end
+            if entry then print("[Drip] Prioritizing", entry.zone.Name, tree.Name) end
             local function ready()
+                if not scanReady() then return false end
+                if not entry and (#dripTargets > 0 or next(pendingTrees)) then return false end
+                if entry and (tree:GetAttribute("Health") == 0 or
+                    (entry.source ~= tree and not entry.source:IsDescendantOf(tree))
+                    or not dripMarker(entry.source)) then return false end
                 return canChopIdle() and plr.Character == char and root.Parent == char
                     and not root.Anchored and tree:IsDescendantOf(workspace) and part.Parent
                     and tree:GetAttribute("State") == "Standing"
             end
             if not ready() then return end
-            if not walkToTree(tree, part, root, ready) then return end
+            if not walkToTree(tree, part, root, ready) then
+                if entry and ready() then retryAfter[tree] = os.clock() + 15 end
+                return
+            end
             task.wait(0.5)
             if not ready() then return end
             if axe.Parent == backpack then
