@@ -33,6 +33,9 @@ local Config = {
     TradeRetrySeconds = {7, 15}, -- Sampled again for each retry.
 }
 
+-- KadReset API v1
+local function startHub(__run)
+local task = __run.tasks
 -- ==============================================================
 -- === MASTER TUTORIAL AUTO-COMPLETE SCRIPT (FINAL WORKING) ===
 -- ==============================================================
@@ -72,7 +75,7 @@ do
             and (cfg.ReporterUsername=="" or cfg.ReporterUsername:lower()==plr.Name:lower())
     end
     local function listen(signal,fn)
-        table.insert(session.connections,signal:Connect(fn))
+        table.insert(session.connections,__run.connect(signal, fn))
     end
     local function parseSpawn(raw,category)
         if category=="Pet" or type(raw)~="string" then return end
@@ -278,7 +281,7 @@ do
         local function transfer(id)
             tried[id] = os.clock() + 45
             local failure
-            local connection = service.TeleportInitFailed:Connect(function(player, result, _, place)
+            local connection = __run.connect(service.TeleportInitFailed, function(player, result, _, place)
                 if player == plr and place == game.PlaceId then failure = tostring(result) end
             end)
             print("[Harvest] Joining another server")
@@ -307,7 +310,7 @@ do
                 task.wait(delay)
             end
         end
-        listener = plr:GetAttributeChangedSignal("TimePoints"):Connect(function()
+        listener = __run.connect(plr:GetAttributeChangedSignal("TimePoints"), function()
             local balance = tonumber(plr:GetAttribute("TimePoints"))
             if not balance or env.EggHubHarvest ~= listener then return end
             local before = previous
@@ -328,118 +331,6 @@ end
 
 local playerGui = plr:WaitForChild("PlayerGui")
 
--- Show the balance on launch, independently of trade and tutorial readiness.
-task.spawn(function()
-    local name = "LaunchPointsDisplay"
-    local old = playerGui:FindFirstChild(name)
-    if old then old:Destroy() end
-    if not Config.ShowPoints then return end
-
-    local gui = Instance.new("ScreenGui")
-    gui.Name = name
-    gui.ResetOnSpawn = false
-    -- Use the top-left of the playable area, clear of Roblox's menu buttons.
-    gui.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets
-    gui.DisplayOrder = 2147483647
-    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    local panel = Instance.new("Frame")
-    panel.Name = "Balance"
-    panel.AnchorPoint = Vector2.new(0, 0)
-    panel.Position = UDim2.fromOffset(2, 2)
-    panel.BackgroundColor3 = Color3.fromRGB(12, 20, 34)
-    panel.BorderSizePixel = 0
-    panel.Parent = gui
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0.09, 0)
-    corner.Parent = panel
-    local border = Instance.new("UIStroke")
-    border.Color = Color3.fromRGB(19, 231, 215)
-    border.Thickness = 2
-    border.Parent = panel
-
-    local function label(key, value, y, height, color)
-        local text = Instance.new("TextLabel")
-        text.Name = key
-        text.Position = UDim2.fromScale(0.05, y)
-        text.Size = UDim2.fromScale(0.9, height)
-        text.BackgroundTransparency = 1
-        text.Font = Enum.Font.GothamBold
-        text.TextColor3 = color
-        text.TextScaled = true
-        text.ZIndex = 10
-        text.Text = value
-        text.Parent = panel
-        return text
-    end
-    local title = label("Title", "POINTS", 0.075, 0.15, border.Color)
-    local count = label("TimePoints", "...", 0.24, 0.5, Color3.fromRGB(255, 225, 76))
-    local chocTitle = label("ChocolateTitle", "CHOCO", 0.16, 0.17, Color3.fromRGB(242, 174, 126))
-    local chocolate = label("Chocolate", "...", 0.36, 0.3, Color3.fromRGB(255, 222, 190))
-    local account = label("Account", "@" .. plr.Name, 0.79, 0.13, Color3.fromRGB(241, 245, 255))
-    gui.Parent = playerGui
-    local function layout()
-        local size = gui.AbsoluteSize
-        local compact = size.X <= 400 or size.Y <= 260
-        title.Visible = not compact
-        account.Visible = not compact
-        if compact then
-            panel.Size = UDim2.fromOffset(math.clamp(size.X - 4, 1, 132), math.clamp(size.Y - 4, 1, 38))
-            count.Position = UDim2.fromScale(0.02, 0.05)
-            count.Size = UDim2.fromScale(0.62, 0.9)
-            chocTitle.Position = UDim2.fromScale(0.66, 0.1)
-            chocTitle.Size = UDim2.fromScale(0.32, 0.29)
-            chocolate.Position = UDim2.fromScale(0.66, 0.41)
-            chocolate.Size = UDim2.fromScale(0.32, 0.49)
-        else
-            panel.Size = UDim2.fromOffset(math.clamp(size.X * 0.32, 132, 360), math.clamp(size.Y * 0.38, 96, 246))
-            count.Position = UDim2.fromScale(0.05, 0.24)
-            count.Size = UDim2.fromScale(0.9, 0.34)
-            chocTitle.Position = UDim2.fromScale(0.2, 0.61)
-            chocTitle.Size = UDim2.fromScale(0.32, 0.13)
-            chocolate.Position = UDim2.fromScale(0.53, 0.59)
-            chocolate.Size = UDim2.fromScale(0.27, 0.17)
-        end
-    end
-    gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(layout)
-    layout()
-
-    local started = false
-    local function refresh()
-        if not gui.Parent then return end
-        local balance = tonumber(plr:GetAttribute("TimePoints"))
-        count.Text = balance and tostring(balance) or "..."
-        chocolate.Text = tostring(plr:GetAttribute("Chocolate") or "...")
-        if balance and not started then
-            started = true
-            if Config.PointsDisplaySeconds > 0 then
-                task.delay(Config.PointsDisplaySeconds, function()
-                    if gui.Parent then gui:Destroy() end
-                end)
-            end
-        end
-    end
-    local lastStep = plr:GetAttribute("TutorialStep")
-    local function updateColor()
-        local step = plr:GetAttribute("TutorialStep")
-        if step ~= nil then lastStep = step end
-        local finished = plr:GetAttribute("ClientLoaded") == true and step == nil
-            and (lastStep == nil or lastStep == "Train")
-        count.TextColor3 = finished and Color3.fromRGB(255, 225, 76) or Color3.fromRGB(255, 55, 55)
-    end
-    local listener = plr:GetAttributeChangedSignal("TimePoints"):Connect(refresh)
-    local chocolateListener = plr:GetAttributeChangedSignal("Chocolate"):Connect(refresh)
-    local stepListener = plr:GetAttributeChangedSignal("TutorialStep"):Connect(updateColor)
-    local loadListener = plr:GetAttributeChangedSignal("ClientLoaded"):Connect(updateColor)
-    gui.Destroying:Connect(function()
-        listener:Disconnect()
-        chocolateListener:Disconnect()
-        stepListener:Disconnect()
-        loadListener:Disconnect()
-    end)
-    updateColor()
-    refresh()
-end)
-
 -- Hide just the loader's status panel, leaving its idle connection running.
 if Config.HideAntiAFKBanner then
     local env = type(getgenv) == "function" and getgenv() or _G
@@ -458,7 +349,7 @@ if Config.HideAntiAFKBanner then
         end
         if panel.Visible then
             panel.Visible = false
-            table.insert(connections, panel:GetPropertyChangedSignal("Visible"):Connect(function()
+            table.insert(connections, __run.connect(panel:GetPropertyChangedSignal("Visible"), function()
                 if panel.Visible then panel.Visible = false end
             end))
         end
@@ -472,7 +363,7 @@ if Config.HideAntiAFKBanner then
     local function watch(root)
         if not root or roots[root] then return end
         roots[root] = true
-        table.insert(connections, root.DescendantAdded:Connect(inspect))
+        table.insert(connections, __run.connect(root.DescendantAdded, inspect))
         for _, item in ipairs(root:GetDescendants()) do
             if item:IsA("TextLabel") or item:IsA("TextButton") then pcall(hideBanner, item) end
         end
@@ -575,7 +466,7 @@ task.spawn(function()
         end
     end
 
-    canvas:GetPropertyChangedSignal("AbsoluteSize"):Connect(layout)
+    __run.connect(canvas:GetPropertyChangedSignal("AbsoluteSize"), layout)
     gui.Parent = playerGui
     layout()
 end)
@@ -608,17 +499,17 @@ local function watchAnnouncement(gui)
     end
     local function watchLabel(label)
         if label.Name == "Text" and label:IsA("TextLabel") then
-            table.insert(worldNoticeConnections, label:GetPropertyChangedSignal("Text"):Connect(inspect))
+            table.insert(worldNoticeConnections, __run.connect(label:GetPropertyChangedSignal("Text"), inspect))
             inspect()
         end
     end
     for _, item in ipairs(gui:GetDescendants()) do watchLabel(item) end
-    table.insert(worldNoticeConnections, gui.DescendantAdded:Connect(watchLabel))
-    table.insert(worldNoticeConnections, gui:GetPropertyChangedSignal("Enabled"):Connect(inspect))
+    table.insert(worldNoticeConnections, __run.connect(gui.DescendantAdded, watchLabel))
+    table.insert(worldNoticeConnections, __run.connect(gui:GetPropertyChangedSignal("Enabled"), inspect))
     inspect()
 end
 for _, gui in ipairs(playerGui:GetChildren()) do watchAnnouncement(gui) end
-table.insert(worldNoticeConnections, playerGui.ChildAdded:Connect(watchAnnouncement))
+table.insert(worldNoticeConnections, __run.connect(playerGui.ChildAdded, watchAnnouncement))
 print("[World notices] Hidden when received")
 
 -- Hide only falling snow, including replacements after loading.
@@ -632,17 +523,17 @@ do
                 if emitter.Enabled then emitter.Enabled = false end
                 emitter:Clear()
             end
-            emitter:GetPropertyChangedSignal("Enabled"):Connect(stopSnow)
+            __run.connect(emitter:GetPropertyChangedSignal("Enabled"), stopSnow)
             stopSnow()
             print("[Snow] Disabled", emitter:GetFullName())
         end
-        source.ChildAdded:Connect(watchEmitter)
+        __run.connect(source.ChildAdded, watchEmitter)
         for _, child in ipairs(source:GetChildren()) do watchEmitter(child) end
     end
 
     if not workspace:GetAttribute("LocalSnowWatcherActive") then
         workspace:SetAttribute("LocalSnowWatcherActive", true)
-        workspace.ChildAdded:Connect(watchSnowfall)
+        __run.connect(workspace.ChildAdded, watchSnowfall)
         for _, child in ipairs(workspace:GetChildren()) do watchSnowfall(child) end
     end
 end
@@ -650,7 +541,7 @@ end
 -- Preserve the nine farming zones on initial load and when zones reappear.
 do
     local function watchChildren(parent, callback)
-        parent.ChildAdded:Connect(callback)
+        __run.connect(parent.ChildAdded, callback)
         for _, child in ipairs(parent:GetChildren()) do
             callback(child)
         end
@@ -682,6 +573,7 @@ local function restoreSpeed()
     end
     speedOwner = nil
 end
+__run.restoreSpeed = restoreSpeed
 local paths = game:GetService("PathfindingService")
 local route = 0
 local function walkTo(goal, radius, allowed, inRange)
@@ -971,7 +863,7 @@ local function startTrade(ticket)
         end
         if session.pointsListener then return false end
         print("[Trade] Waiting for points", points or "not loaded", "minimum", session.minimumPoints)
-        session.pointsListener = plr:GetAttributeChangedSignal("TimePoints"):Connect(function()
+        session.pointsListener = __run.connect(plr:GetAttributeChangedSignal("TimePoints"), function()
             if not session.pointsListener then return end
             if not active() or session.stopped or plr:GetAttribute(statusKey) then
                 stopWaitingForPoints()
@@ -993,7 +885,7 @@ local function startTrade(ticket)
     session.hasPendingTrade = function()
         return current and valid(current) and (current.preparing or os.clock() < current.expires)
     end
-    session.connection = trade.OnClientEvent:Connect(function(action, data)
+    session.connection = __run.connect(trade.OnClientEvent, function(action, data)
         if not active() then return end
         if receiver and not current then
             print("[Trade] Incoming event", tostring(action), typeof(data), tostring(data))
@@ -1206,7 +1098,7 @@ if Config.AutoTrade and not reuse then
         end)
     end
     for _, key in ipairs({"ClientLoaded", "TutorialStep", "LocalTutorialRunning"}) do
-        table.insert(session.gateListeners, plr:GetAttributeChangedSignal(key):Connect(updateGate))
+        table.insert(session.gateListeners, __run.connect(plr:GetAttributeChangedSignal(key), updateGate))
     end
     updateGate()
 end
@@ -1352,7 +1244,7 @@ end
 local function watchDripAdditions(zones)
     if scannedZones == zones then return end
     if tradeEnv.EggHubDripAdded then tradeEnv.EggHubDripAdded:Disconnect() end
-    tradeEnv.EggHubDripAdded = zones.DescendantAdded:Connect(function(obj)
+    tradeEnv.EggHubDripAdded = __run.connect(zones.DescendantAdded, function(obj)
         if tradeEnv.EggHubIdle ~= idleToken then return end
         local tree = obj
         while tree and tree ~= zones do
@@ -1607,8 +1499,10 @@ local function retrySlotTwo(item)
     progress.equipAt = os.clock() + Config.TutorialEquipDelay
     print("[Tutorial] Trying slot 2 for", step)
     VIM:SendKeyEvent(true, Enum.KeyCode.Two, false, game)
+    __run.release = function() VIM:SendKeyEvent(false, Enum.KeyCode.Two, false, game) end
     wait(0.15)
     VIM:SendKeyEvent(false, Enum.KeyCode.Two, false, game)
+    __run.release = nil
     wait(0.75)
 end
 
@@ -1620,8 +1514,10 @@ local function pressE(holdDuration)
     if not stillCurrent() then return false end
     local emulatorHold = math.max((holdDuration or 0) + 1.5, 5)
     VIM:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+    __run.release = function() VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game) end
     wait(emulatorHold)
     VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+    __run.release = nil
     wait(2.5)
 end
 
@@ -1645,8 +1541,10 @@ local function holdPrompt(prompt)
         pressE(prompt.HoldDuration)
     else
         prompt:InputHoldBegin()
+        __run.release = function() prompt:InputHoldEnd() end
         wait(math.max(prompt.HoldDuration + 2, 5))
         if prompt.Parent then prompt:InputHoldEnd() end
+        __run.release = nil
         wait(2)
     end
     return true
@@ -1665,8 +1563,10 @@ local function centerClick(targetPos, approachOffset)
     local cx, cy = viewport.X / 2, viewport.Y / 2
     
     VIM:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+    __run.release = function() VIM:SendMouseButtonEvent(cx, cy, 0, false, game, 1) end
     wait(0.2)
     VIM:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+    __run.release = nil
     wait(2)
 end
 
@@ -2010,9 +1910,242 @@ local function resumeTutorial()
     end
 end
 local observed = getStep()
-tradeEnv.EggHubStepListener = plr:GetAttributeChangedSignal("TutorialStep"):Connect(function()
+tradeEnv.EggHubStepListener = __run.connect(plr:GetAttributeChangedSignal("TutorialStep"), function()
     print("[GAME STEP] Changed:", tostring(observed), "->", tostring(getStep()))
     observed = getStep()
     resumeTutorial()
 end)
 resumeTutorial()
+end
+
+-- Refresh returns the new hub without starting a second downloader.
+if ... == "KadResetV1" then return startHub end
+local url = "https://raw.githubusercontent.com/kenzylower/script_2026/refs/heads/main/kad_old.lua"
+if not game:IsLoaded() then game.Loaded:Wait() end
+local player = game:GetService("Players").LocalPlayer
+local pg = player:WaitForChild("PlayerGui")
+local env = type(getgenv) == "function" and getgenv() or _G
+local previous = env.KadResetPanel
+if previous and previous.gui.Parent then
+    previous.reload()
+    return
+end
+
+local rgb = Color3.fromRGB
+local function make(kind, parent, props)
+    local obj = Instance.new(kind)
+    for k,v in pairs(props) do obj[k] = v end
+    obj.Parent = parent
+    return obj
+end
+local gui = make("ScreenGui", pg, {
+    Name="KadResetPanel", ResetOnSpawn=false, DisplayOrder=2147483647,
+    ScreenInsets=Enum.ScreenInsets.CoreUISafeInsets
+})
+local panel = make("Frame", gui, {
+    Position=UDim2.fromOffset(2,2), BackgroundColor3=rgb(12,20,34), BorderSizePixel=0
+})
+local mint = rgb(39,231,203)
+local function round(obj)
+    make("UICorner",obj,{CornerRadius=UDim.new(0,5)})
+end
+round(panel)
+make("UIStroke",panel,{Thickness=1.5,Color=mint})
+local function label(text,x,y,w,h,color,button)
+    return make(button and "TextButton" or "TextLabel",panel,{
+        Name=text, Text=text, Position=UDim2.fromScale(x,y), Size=UDim2.fromScale(w,h),
+        TextColor3=color, BackgroundTransparency=button and 0 or 1,
+        BackgroundColor3=mint, BorderSizePixel=0, TextScaled=true,
+        Font=Enum.Font.GothamBold
+    })
+end
+local reset = label("RESET",.016,.06,.47,.88,rgb(6,31,37),true)
+round(reset)
+make("UIPadding",reset,{PaddingLeft=UDim.new(.06,0),PaddingRight=UDim.new(.06,0)})
+label("PTS",.505,.09,.18,.34,rgb(199,219,238)).Visible=Config.ShowPoints
+local points = label("Points",.691,.035,.295,.44,mint)
+label("CHOCO",.5,.55,.2,.33,rgb(241,171,116)).Visible=Config.ShowPoints
+local choco = label("Chocolate",.701,.52,.275,.42,rgb(255,222,190))
+local errorText = label("Status",0,1.08,1,.65,rgb(255,192,173))
+errorText.BackgroundTransparency=0
+errorText.BackgroundColor3=rgb(57,23,34)
+errorText.TextWrapped=true
+errorText.Visible=false
+round(errorText)
+local function layout()
+    local s=gui.AbsoluteSize
+    local compact=s.X<=400 or s.Y<=260
+    panel.Size=UDim2.fromOffset(math.max(1,math.min(s.X-4,compact and 132 or 238)),
+        math.max(1,math.min(s.Y-4,compact and 38 or 64)))
+end
+local lastStep
+local function update()
+    points.Visible=Config.ShowPoints
+    choco.Visible=Config.ShowPoints
+    local step=player:GetAttribute("TutorialStep")
+    lastStep=step or lastStep
+    local done=player:GetAttribute("ClientLoaded")==true and step==nil
+        and (lastStep==nil or lastStep=="Train")
+    points.TextColor3=done and rgb(255,225,76) or rgb(255,55,55)
+    points.Text=tostring(player:GetAttribute("TimePoints") or "...")
+    choco.Text=tostring(player:GetAttribute("Chocolate") or "...")
+end
+local listeners={}
+for _,key in ipairs({"TimePoints","Chocolate","ClientLoaded","TutorialStep"}) do
+    table.insert(listeners,player:GetAttributeChangedSignal(key):Connect(update))
+end
+gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(layout)
+layout()
+update()
+
+local function newRun()
+    local run={connections={},threads={},flags={},tasks=setmetatable({},{__index=task})}
+    for _,key in ipairs({"LocalSnowWatcherActive","LocalFirstThreeZonesActive"}) do
+        if not workspace:GetAttribute(key) then table.insert(run.flags,key) end
+    end
+    local function wrap(fn)
+        return function(...)
+            if run.closed then return end
+            local co=coroutine.running()
+            run.threads[co]=true
+            local ok,msg=pcall(fn,...)
+            run.threads[co]=nil
+            if not ok and not run.closed then warn("[Kad] "..tostring(msg)) end
+        end
+    end
+    function run.connect(signal,fn)
+        assert(not run.closed,"Run ended")
+        local c=signal:Connect(wrap(fn))
+        run.connections[c]=true
+        return c
+    end
+    function run.tasks.spawn(fn,...)
+        if not run.closed then return task.spawn(wrap(fn),...) end
+    end
+    function run.tasks.defer(fn,...)
+        if run.closed then return end
+        local co=task.defer(wrap(fn),...)
+        run.threads[co]=true
+        return co
+    end
+    function run.tasks.delay(seconds,fn,...)
+        if run.closed then return end
+        local co=task.delay(seconds,wrap(fn),...)
+        run.threads[co]=true
+        return co
+    end
+    function run.stop()
+        run.closed=true
+        for c in pairs(run.connections) do c:Disconnect() end
+        for co in pairs(run.threads) do pcall(task.cancel,co) end
+        if run.release then pcall(run.release) end
+        if run.restoreSpeed then pcall(run.restoreSpeed) end
+        for _,key in ipairs(run.flags) do workspace:SetAttribute(key,nil) end
+    end
+    return run
+end
+
+local function disconnect(c)
+    if c then pcall(function() c:Disconnect() end) end
+end
+local function clearOld()
+    local old=env.KadManagedRun
+    if old then old.stop() end
+    env.KadManagedRun=nil
+    env.EggHubStartup=nil
+    env.EggHubIdle=nil
+    local trade=env.EggHubTrade
+    if trade then
+        trade.stopped=true
+        trade.ticket=nil
+        disconnect(trade.connection)
+        disconnect(trade.pointsListener)
+        for _,c in pairs(trade.gateListeners or {}) do disconnect(c) end
+        env.EggHubTrade=nil
+    end
+    local alerts=env.EggHubWorldFruitAlerts
+    if alerts then
+        for _,c in pairs(alerts.connections or {}) do disconnect(c) end
+        env.EggHubWorldFruitAlerts=nil
+    end
+    for _,key in ipairs({"EggHubHarvest","EggHubDripAdded","EggHubStepListener"}) do
+        disconnect(env[key])
+        env[key]=nil
+    end
+    for _,key in ipairs({"WorldNoticeConnections","EggHubBannerWatch"}) do
+        for _,c in pairs(env[key] or {}) do disconnect(c) end
+        env[key]=nil
+    end
+    for _,name in ipairs({"LaunchPointsDisplay","LauncherReadinessMarkerV1"}) do
+        local obj=pg:FindFirstChild(name)
+        if obj then obj:Destroy() end
+    end
+    player:SetAttribute("LocalTutorialRunning",nil)
+end
+local busy=false
+local serial=0
+local function failed(message,err)
+    reset.Text="RETRY"
+    reset.BackgroundColor3=rgb(255,148,121)
+    errorText.Text=message
+    errorText.Visible=true
+    warn("[Kad reset] "..tostring(err))
+end
+local function reload(initial)
+    if busy then return end
+    busy=true
+    serial=serial+1
+    local id=serial
+    reset.Text="GET..."
+    reset.BackgroundColor3=rgb(119,201,255)
+    errorText.Visible=false
+    task.delay(25,function()
+        if id==serial and busy then
+            serial=serial+1
+            busy=false
+            failed("Download timed out","Timeout")
+        end
+    end)
+    local phase="Download failed"
+    local ok,err=pcall(function()
+        local chunk=startHub
+        if not initial then
+            local src=game:HttpGet(url.."?refresh="..tostring(DateTime.now().UnixTimestampMillis))
+            phase="Invalid GitHub script"
+            assert(src:find("-- KadReset API v1",1,true), phase)
+            local factory,reason=loadstring(src,"=kad_old.lua")
+            assert(factory,reason)
+            chunk=factory("KadResetV1")
+            assert(type(chunk)=="function",phase)
+        end
+        if serial~=id or not gui.Parent then return end
+        local trade=env.EggHubTrade
+        phase="Finish trade first"
+        assert(not (trade and (trade.inTrade or (trade.hasPendingTrade and trade.hasPendingTrade()))),phase)
+        phase="Cleanup failed"
+        clearOld()
+        phase="Startup failed"
+        local run=newRun()
+        env.KadManagedRun=run
+        reset.Text="RESET"
+        reset.BackgroundColor3=mint
+        run.tasks.spawn(function()
+            local started,reason=pcall(chunk,run)
+            if not started and env.KadManagedRun==run then
+                failed("Startup failed",reason)
+                clearOld()
+            end
+        end)
+    end)
+    if serial~=id then return end
+    busy=false
+    if not ok then failed(phase,err) end
+end
+env.KadResetPanel={gui=gui,reload=reload}
+reset.Activated:Connect(function() reload(false) end)
+gui.Destroying:Connect(function()
+    serial=serial+1
+    for _,c in ipairs(listeners) do disconnect(c) end
+    if env.KadResetPanel and env.KadResetPanel.gui==gui then env.KadResetPanel=nil end
+end)
+reload(true)
