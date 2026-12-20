@@ -1,4 +1,12 @@
 local Config = {
+    -- Private Discord destination. Do not publish this file.
+    WorldAlerts = {
+        Enabled = true,
+        AllMutations = true, -- Testing. Set false to use only the names below.
+        Mutations = {Glitched=true, Glitch=true, Nebula=true, Divine=true},
+        DuplicateSeconds = 30,
+        Webhook = "https://discord.com/api/webhooks/1584222886531436624/_DwECsX5aHePlJt_VFbD2xWUILsf4Nx6_Bgir2P86otFF1rPf58CPC91916X0ztu5HbF",
+    },
     ShowPoints = true,
     ServerHopAfterHarvest = true, -- Any TimePoints decrease on a non-main account.
     HarvestWebhook = "https://discord.com/api/webhooks/1568681241304113233/h-_gczi0ItwuGaP3epPEm-LcFLtAfIWcQp1HXPK_7sU-nmveLFHBRLM6roNYdPKhrSfS", -- Optional private EggHubWebhook.txt in the executor workspace.
@@ -46,6 +54,104 @@ if not plr then
     warn("LocalPlayer is unavailable; tutorial did not start.")
     return
 end
+
+-- World fruit alerts run independently of the tutorial, trades and forest scans.
+do
+    local cfg = Config.WorldAlerts
+    local env = type(getgenv) == "function" and getgenv() or _G
+    local old = env.EggHubWorldFruitAlerts
+    if old then
+        for _,c in ipairs(old.connections) do c:Disconnect() end
+    end
+    local session = {connections={},seen=old and old.job==game.JobId and old.seen or {},job=game.JobId}
+    env.EggHubWorldFruitAlerts = session
+    local function live()
+        return cfg.Enabled and env.EggHubWorldFruitAlerts == session and plr.Parent ~= nil
+    end
+    local function listen(signal,fn)
+        table.insert(session.connections,signal:Connect(fn))
+    end
+    local function parseSpawn(raw,category)
+        if category=="Pet" or type(raw)~="string" then return end
+        local text = raw:gsub("<.->",""):gsub("&amp;","&"):gsub("&nbsp;"," "):gsub("%s+"," ")
+        text = text:match("^%s*(.-)%s*$"):gsub("^%[[^%]]+%]%s*:?%s*","")
+        local lower = text:lower()
+        if lower:find("hatched",1,true) then return end
+        local subject,zone = lower:match("^an? (.-) appeared in zone (%d+)")
+        if not zone or subject=="" then return end
+        if not cfg.AllMutations then
+            local allowed = false
+            for name,enabled in pairs(cfg.Mutations) do
+                if enabled and (" "..subject.." "):find(" "..name:lower().." ",1,true) then
+                    allowed = true
+                    break
+                end
+            end
+            if not allowed then return end
+        end
+        return text,subject.."|"..zone
+    end
+    local function deliver(text)
+        local send = request or http_request or (syn and syn.request)
+        if type(send)~="function" then warn("[World alerts] HTTP unavailable") return end
+        local http = game:GetService("HttpService")
+        local payload = http:JSONEncode({content=(text:sub(1,1500):gsub("@","(at)")),allowed_mentions={parse={}}})
+        for attempt=1,3 do
+            if not live() then return end
+            local ok,response = pcall(send,{Url=cfg.Webhook,Method="POST",
+                Headers={["Content-Type"]="application/json"},Body=payload})
+            local code = ok and type(response)=="table" and tonumber(response.StatusCode)
+            if code and code>=200 and code<300 then
+                print("[World alerts] Delivered",text)
+                return
+            end
+            if not code or (code~=429 and code<500) or attempt==3 then
+                warn("[World alerts] Delivery unconfirmed",code or "HTTP error")
+                return
+            end
+            local delay = attempt*3
+            if code==429 then
+                local decoded,data = pcall(function() return http:JSONDecode(response.Body) end)
+                if decoded and type(data)=="table" then delay=math.max(delay,tonumber(data.retry_after) or 0) end
+            end
+            task.wait(delay)
+        end
+    end
+    local function receive(raw,_,category)
+        if not live() then return end
+        local text,key = parseSpawn(raw,category)
+        if not text then return end
+        local now = os.clock()
+        for id,at in pairs(session.seen) do
+            if now-at>=cfg.DuplicateSeconds then session.seen[id]=nil end
+        end
+        if session.seen[key] then return end
+        session.seen[key]=now
+        task.spawn(deliver,text)
+    end
+    if live() then
+        pcall(function()
+            listen(game:GetService("TextChatService").MessageReceived,function(msg)
+                if msg.TextSource==nil then receive(msg.Text) end
+            end)
+        end)
+        local storage=game:GetService("ReplicatedStorage")
+        local function watch(obj)
+            if not live() or (obj.Name~="Announce" and obj.Name~="Notify") or not obj:IsA("RemoteEvent") then return end
+            local folder=obj.Parent
+            local egg=folder and folder.Parent
+            if folder and folder.Name=="Remotes" and egg and egg.Name=="EggGame" and egg.Parent==storage then
+                listen(obj.OnClientEvent,receive)
+            end
+        end
+        listen(storage.DescendantAdded,watch)
+        local egg=storage:FindFirstChild("EggGame")
+        local folder=egg and egg:FindFirstChild("Remotes")
+        if folder then for _,obj in ipairs(folder:GetChildren()) do watch(obj) end end
+        print("[World alerts] Listening continuously",cfg.AllMutations and "all mutations" or "configured mutations")
+    end
+end
+-- End world fruit alerts.
 
 local function leavingAfterHarvest()
     return Config.ServerHopAfterHarvest and plr.Name:lower() ~= Config.MainUsername:lower()
