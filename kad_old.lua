@@ -1472,6 +1472,7 @@ if Config.IdleChop and plr.Name:lower() ~= Config.MainUsername:lower() then
 end
 if tradeEnv.EggHubStepListener then tradeEnv.EggHubStepListener:Disconnect() end
 plr:SetAttribute("LocalTutorialRunning", nil)
+if __run.onReady then __run.onReady() end
 if not Config.AutoTutorial then return end
 
 local function ownsTutorial()
@@ -2002,7 +2003,7 @@ local function round(obj)
     make("UICorner",obj,{CornerRadius=UDim.new(0,5)})
 end
 round(panel)
-make("UIStroke",panel,{Thickness=1.5,Color=mint})
+local outline=make("UIStroke",panel,{Thickness=1.5,Color=mint})
 local function label(text,x,y,w,h,color,button)
     return make(button and "TextButton" or "TextLabel",panel,{
         Name=text, Text=text, Position=UDim2.fromScale(x,y), Size=UDim2.fromScale(w,h),
@@ -2136,9 +2137,14 @@ local function clearOld()
 end
 local busy=false
 local serial=0
+local function paintPanel(background,accent)
+    panel.BackgroundColor3=background
+    outline.Color=accent
+    reset.BackgroundColor3=accent
+end
 local function failed(message,err)
     reset.Text="RETRY"
-    reset.BackgroundColor3=rgb(255,148,121)
+    paintPanel(rgb(94,15,31),rgb(255,113,113))
     errorText.Text=message
     errorText.Visible=true
     warn("[Kad reset] "..tostring(err))
@@ -2149,7 +2155,7 @@ local function reload(initial)
     serial=serial+1
     local id=serial
     reset.Text="GET..."
-    reset.BackgroundColor3=rgb(119,201,255)
+    paintPanel(rgb(15,55,132),rgb(102,195,255))
     errorText.Visible=false
     task.delay(25,function()
         if id==serial and busy then
@@ -2179,8 +2185,17 @@ local function reload(initial)
         phase="Startup failed"
         local run=newRun()
         env.KadManagedRun=run
-        reset.Text="RESET"
-        reset.BackgroundColor3=mint
+        reset.Text="WAIT"
+        run.onReady=function()
+            if not gui.Parent or id~=serial or env.KadManagedRun~=run then return end
+            reset.Text="RESET"
+            paintPanel(rgb(3,88,49),rgb(72,255,134))
+            task.delay(5,function()
+                if gui.Parent and id==serial and env.KadManagedRun==run and not errorText.Visible then
+                    paintPanel(rgb(12,20,34),mint)
+                end
+            end)
+        end
         run.tasks.spawn(function()
             local started,reason=pcall(chunk,run)
             if not started and env.KadManagedRun==run then
