@@ -4,7 +4,7 @@ local Config = {
         Enabled = true,
         AllMutations = false, -- Discord filter
         ReportToFinder = true, -- Alts publish username and server ID to the public tracker.
-        FinderAllMutations = true, -- Set false to use the Discord mutation list.
+        FinderAllMutations = false, -- Set false to use the Discord mutation list.
         PingEveryoneOnGlitched = true, -- Only Glitched, not Glitch or other mutations.
         Mutations = {Glitched=true, Glitch=true, Nebula=true, Divine=true},
         SharedDedup = true, -- One claim per fruit, zone and five-minute reset across a shared workspace.
@@ -1971,15 +1971,16 @@ end)
 resumeTutorial()
 end
 
--- Refresh returns the new hub without starting a second downloader.
-if ... == "KadResetV1" then return startHub end
+-- Previous panels call this entry point with a newly allocated run.
+-- New panels pass true after cleanup so this version creates its own run.
+local function mount(handoff)
 local url = "https://raw.githubusercontent.com/kenzylower/script_2026/refs/heads/main/kad_old.lua"
 if not game:IsLoaded() then game.Loaded:Wait() end
 local player = game:GetService("Players").LocalPlayer
 local pg = player:WaitForChild("PlayerGui")
 local env = type(getgenv) == "function" and getgenv() or _G
 local previous = env.KadResetPanel
-if previous and previous.gui.Parent then
+if not handoff and previous and previous.gui.Parent then
     previous.reload()
     return
 end
@@ -2166,24 +2167,30 @@ local function reload(initial)
     end)
     local phase="Download failed"
     local ok,err=pcall(function()
-        local chunk=startHub
+        local replacement
         if not initial then
             local src=game:HttpGet(url.."?refresh="..tostring(DateTime.now().UnixTimestampMillis))
             phase="Invalid GitHub script"
             assert(src:find("-- KadReset API v1",1,true), phase)
             local factory,reason=loadstring(src,"=kad_old.lua")
             assert(factory,reason)
-            chunk=factory("KadResetV1")
-            assert(type(chunk)=="function",phase)
+            assert(src:find("-- KadReset panel v2",1,true),phase)
+            replacement=factory("KadResetV1")
+            assert(type(replacement)=="function",phase)
         end
         if serial~=id or not gui.Parent then return end
         local trade=env.EggHubTrade
         phase="Finish trade first"
         assert(not (trade and (trade.inTrade or (trade.hasPendingTrade and trade.hasPendingTrade()))),phase)
         phase="Cleanup failed"
-        clearOld()
+        if not (initial and handoff) then clearOld() end
         phase="Startup failed"
-        local run=newRun()
+        if replacement then
+            replacement(true)
+            return
+        end
+        local run=type(handoff)=="table" and handoff or newRun()
+        handoff=nil
         env.KadManagedRun=run
         reset.Text="WAIT"
         run.onReady=function()
@@ -2197,7 +2204,7 @@ local function reload(initial)
             end)
         end
         run.tasks.spawn(function()
-            local started,reason=pcall(chunk,run)
+            local started,reason=pcall(startHub,run)
             if not started and env.KadManagedRun==run then
                 failed("Startup failed",reason)
                 clearOld()
@@ -2215,4 +2222,11 @@ gui.Destroying:Connect(function()
     for _,c in ipairs(listeners) do disconnect(c) end
     if env.KadResetPanel and env.KadResetPanel.gui==gui then env.KadResetPanel=nil end
 end)
+if handoff and previous and previous.gui.Parent then previous.gui:Destroy() end
+previous=nil
 reload(true)
+end
+
+-- KadReset panel v2
+if ... == "KadResetV1" then return mount end
+mount(nil)
