@@ -2,7 +2,9 @@ local Config = {
     -- Private Discord destination. Do not publish this file.
     WorldAlerts = {
         Enabled = true,
-        AllMutations = false, -- Testing. Set false to use only the names below.
+        AllMutations = false, -- Discord filter
+        ReportToFinder = true, -- Alts publish username and server ID to the public tracker.
+        FinderAllMutations = true, -- Set false to use the Discord mutation list.
         PingEveryoneOnGlitched = true, -- Only Glitched, not Glitch or other mutations.
         Mutations = {Glitched=true, Glitch=true, Nebula=true, Divine=true},
         SharedDedup = true, -- One claim per fruit, zone and five-minute reset across a shared workspace.
@@ -77,25 +79,68 @@ do
     local function listen(signal,fn)
         table.insert(session.connections,__run.connect(signal, fn))
     end
+    local known = {"Dark Matter","Candy Cane","Glitched","Glitch","Divine","Nebula","Astral",
+        "Void","Frozen","Volcanic","Rainbow","Diamond","Toxic","Gold","Chocolate","Electric",
+        "Bloom","Wet","Shiny"}
     local function parseSpawn(raw,category)
         if category=="Pet" or type(raw)~="string" then return end
         local text = raw:gsub("<.->",""):gsub("&amp;","&"):gsub("&nbsp;"," "):gsub("%s+"," ")
         text = text:match("^%s*(.-)%s*$"):gsub("^%[[^%]]+%]%s*:?%s*","")
         local lower = text:lower()
         if lower:find("hatched",1,true) then return end
-        local subject,zone = lower:match("^an? (.-) appeared in zone (%d+)")
+        local start,subject,zone,tail = lower:match("^an? ()(.-) appeared in zone (%d+)()")
         if not zone or subject=="" then return end
-        if not cfg.AllMutations then
-            local allowed = false
-            for name,enabled in pairs(cfg.Mutations) do
-                if enabled and (" "..subject.." "):find(" "..name:lower().." ",1,true) then
-                    allowed = true
+        local allowed = false
+        for name,enabled in pairs(cfg.Mutations) do
+            if enabled and (" "..subject.." "):find(" "..name:lower().." ",1,true) then
+                allowed = true
+                break
+            end
+        end
+        local discord = cfg.AllMutations or allowed
+        local report
+        if cfg.ReportToFinder and plr.Name:lower()~=Config.MainUsername:lower()
+            and (cfg.FinderAllMutations or allowed) then
+            for _,name in ipairs(known) do
+                if subject:sub(1,#name+1)==name:lower().." " then
+                    report = {
+                        mutation=name,fruit=text:sub(start+#name+1,start+#subject-1),
+                        zone=tonumber(zone),zoneName=text:sub(tail):match("^%s*%((.-)%)"),
+                        username=plr.Name,placeId=game.PlaceId,serverId=session.job,
+                    }
                     break
                 end
             end
-            if not allowed then return end
         end
-        return text,subject.."|"..zone,cfg.PingEveryoneOnGlitched and (" "..subject.." "):find(" glitched ",1,true) ~= nil
+        if not discord and not report then return end
+        local ping=cfg.PingEveryoneOnGlitched and (" "..subject.." "):find(" glitched ",1,true)~=nil
+        return text,subject.."|"..zone,ping,discord,report
+    end
+    -- Render deduplicates by server. Discord's shared file claim is intentionally separate.
+    local function sendReport(report)
+        local send=request or http_request or (syn and syn.request)
+        if type(send)~="function" then warn("[Finder] HTTP unavailable") return end
+        local http=game:GetService("HttpService")
+        local payload=http:JSONEncode(report)
+        for attempt=1,4 do
+            if not live() or os.time()>=report.cycleStart+300 then return end
+            local ok,res=pcall(send,{Url="https://mutation-tracker.onrender.com/report",Method="POST",
+                Headers={["Content-Type"]="application/json"},Body=payload})
+            if not live() then return end
+            local code=ok and type(res)=="table" and tonumber(res.StatusCode)
+            if code==200 or code==201 then
+                local valid,body=pcall(function() return http:JSONDecode(res.Body) end)
+                if valid and type(body)=="table" and type(body.duplicate)=="boolean" then
+                    print("[Finder]",body.duplicate and "Already reported" or "Report accepted",report.mutation,report.fruit)
+                    return
+                end
+            elseif code and code>=400 and code<500 and code~=429 and code~=408 then
+                warn("[Finder] Rejected",code)
+                return
+            end
+            if attempt<4 then task.wait(({5,15,40})[attempt]) end
+        end
+        warn("[Finder] Delivery unconfirmed")
     end
     local function claim(key,slot)
         if not cfg.SharedDedup or cfg.ReporterUsername~="" then return true end
@@ -155,9 +200,9 @@ do
             task.wait(delay)
         end
     end
-    local function receive(raw,_,category)
+    local function receive(source,raw,_,category)
         if not live() then return end
-        local text,key,pingEveryone = parseSpawn(raw,category)
+        local text,key,pingEveryone,discord,report = parseSpawn(raw,category)
         if not text then return end
         local receivedAt = os.time()
         local slot = math.floor(receivedAt/300)
@@ -166,12 +211,18 @@ do
         end
         if session.seen[key]==slot then return end
         session.seen[key]=slot
-        task.spawn(deliver,text,key,slot,receivedAt,pingEveryone)
+        if report then
+            report.source=source
+            report.timestamp=receivedAt
+            report.cycleStart=slot*300
+            task.spawn(sendReport,report)
+        end
+        if discord then task.spawn(deliver,text,key,slot,receivedAt,pingEveryone) end
     end
     if live() then
         pcall(function()
             listen(game:GetService("TextChatService").MessageReceived,function(msg)
-                if msg.TextSource==nil then receive(msg.Text) end
+                if msg.TextSource==nil then receive("Chat",msg.Text) end
             end)
         end)
         local storage=game:GetService("ReplicatedStorage")
@@ -180,14 +231,15 @@ do
             local folder=obj.Parent
             local egg=folder and folder.Parent
             if folder and folder.Name=="Remotes" and egg and egg.Name=="EggGame" and egg.Parent==storage then
-                listen(obj.OnClientEvent,receive)
+                local source=obj.Name
+                listen(obj.OnClientEvent,function(...) receive(source,...) end)
             end
         end
         listen(storage.DescendantAdded,watch)
         local egg=storage:FindFirstChild("EggGame")
         local folder=egg and egg:FindFirstChild("Remotes")
         if folder then for _,obj in ipairs(folder:GetChildren()) do watch(obj) end end
-        print("[World alerts] Listening continuously",cfg.AllMutations and "all mutations" or "configured mutations")
+        print("[World alerts] Listening continuously","Discord and Finder filters loaded")
     end
 end
 -- End world fruit alerts.
