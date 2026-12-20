@@ -1,4 +1,4 @@
--- Standalone alt reporter. Sample announcements always stay local.
+-- Standalone alt reporter. Temporary sample upload window.
 local cfg = {
     AllMutations = true, -- false uses the list below
     Mutations = {Glitch=true, Glitched=true, Divine=true, Nebula=true},
@@ -94,7 +94,7 @@ listen(close.Activated,stop)
 listen(gui:GetPropertyChangedSignal("AbsoluteSize"),layout)
 layout()
 
--- Public reports include username and server ID. Samples stay local.
+-- Public reports include username and server ID. Samples are labeled by the server.
 local send=request or http_request or (syn and syn.request)
 local function banner(msg,err)
     if stopped then return end
@@ -106,7 +106,7 @@ if ready then banner("ALT  /  Listening")
 else banner("LOCAL  /  HTTP unavailable",true) end
 
 local function upload(r)
-    if not ready or r.test or r.source=="Sample" then return end
+    if not ready then return end
     if not r.fruit then banner("LOCAL  /  Unknown mutation",true) return end
     for attempt=1,4 do
         if stopped or os.time()>=r.expiresAt then return end
@@ -151,6 +151,11 @@ local function receive(source,raw,category)
     if source=="Sample" then
         record.test=true
         preview={record}
+        if os.time()<1797803100 then
+            task.spawn(upload,record)
+        else
+            banner("Sample local / test ended",true)
+        end
     else
         if seen[key] then duplicates=duplicates+1 return end
         seen[key]=true
