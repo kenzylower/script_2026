@@ -1,4 +1,4 @@
--- Main client. Put READER_TOKEN in MutationReaderToken.txt in the executor workspace.
+-- Main client for the public tracker. Reports are unverified.
 -- Use auto-execute on the main for automatic reopening after a server change.
 if not game:IsLoaded() then game.Loaded:Wait() end
 local player=game:GetService("Players").LocalPlayer
@@ -99,11 +99,9 @@ listen(input.InputChanged,function(e)
 end)
 
 local function api(path,data)
-    local ok,token=pcall(function() return readfile("MutationReaderToken.txt"):match("^%s*(%S+)%s*$") end)
-    if not ok or not token or #token<24 then return nil,"Missing reader token" end
     if type(send)~="function" then return nil,"HTTP unavailable" end
     local options={Url=url..path,Method=data and "POST" or "GET",
-        Headers={Authorization="Bearer "..token,["Content-Type"]="application/json"}}
+        Headers={["Content-Type"]="application/json"}}
     if data then options.Body=http:JSONEncode(data) end
     local success,res=pcall(send,options)
     if not success or type(res)~="table" then return nil,"Network error" end

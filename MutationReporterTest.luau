@@ -94,18 +94,17 @@ listen(close.Activated,stop)
 listen(gui:GetPropertyChangedSignal("AbsoluteSize"),layout)
 layout()
 
--- Only live announcements are uploaded. Store REPORT_TOKEN in the executor workspace.
-local tokenOK,token=pcall(function() return readfile("MutationReportToken.txt"):match("^%s*(%S+)%s*$") end)
+-- Public reports include username and server ID. Samples stay local.
 local send=request or http_request or (syn and syn.request)
 local function banner(msg,err)
     if stopped then return end
     title.Text=msg
     title.TextColor3=err and Color3.fromRGB(255,151,118) or Color3.fromRGB(83,232,195)
 end
-local ready=tokenOK and token and #token>=24 and type(send)=="function"
+local ready=type(send)=="function"
 if ready then banner("ALT  /  Listening")
-elseif type(send)~="function" then banner("LOCAL  /  HTTP unavailable",true)
-else banner("LOCAL  /  Missing report token",true) end
+else banner("LOCAL  /  HTTP unavailable",true) end
+
 local function upload(r)
     if not ready or r.test or r.source=="Sample" then return end
     if not r.fruit then banner("LOCAL  /  Unknown mutation",true) return end
@@ -114,7 +113,7 @@ local function upload(r)
         banner("Sending  /  Attempt "..attempt)
         local ok,res=pcall(send,{
             Url="https://mutation-tracker.onrender.com/report",Method="POST",
-            Headers={Authorization="Bearer "..token,["Content-Type"]="application/json"},
+            Headers={["Content-Type"]="application/json"},
             Body=http:JSONEncode(r)
         })
         if stopped or os.time()>=r.expiresAt then return end
