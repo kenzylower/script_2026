@@ -1,4 +1,4 @@
--- Standalone alt test. Local preview only. No network requests or game actions.
+-- Standalone alt reporter. Sample announcements always stay local.
 local cfg = {
     AllMutations = true, -- false uses the list below
     Mutations = {Glitch=true, Glitched=true, Divine=true, Nebula=true},
@@ -70,7 +70,7 @@ local function item(button,text,x,y,w,h)
     if button then Instance.new("UICorner",t) end
     return t
 end
-local title=item(false,"ALT TEST  /  LOCAL ONLY",.03,.04,.8,.14)
+local title=item(false,"ALT  /  Starting",.03,.04,.8,.14)
 title.TextColor3=Color3.fromRGB(83,232,195)
 local close=item(true,"X",.85,.03,.12,.16)
 local status=item(false,"Listening...",.03,.22,.94,.14)
@@ -94,6 +94,45 @@ listen(close.Activated,stop)
 listen(gui:GetPropertyChangedSignal("AbsoluteSize"),layout)
 layout()
 
+-- Only live announcements are uploaded. Store REPORT_TOKEN in the executor workspace.
+local tokenOK,token=pcall(function() return readfile("MutationReportToken.txt"):match("^%s*(%S+)%s*$") end)
+local send=request or http_request or (syn and syn.request)
+local function banner(msg,err)
+    if stopped then return end
+    title.Text=msg
+    title.TextColor3=err and Color3.fromRGB(255,151,118) or Color3.fromRGB(83,232,195)
+end
+local ready=tokenOK and token and #token>=24 and type(send)=="function"
+if ready then banner("ALT  /  Listening")
+elseif type(send)~="function" then banner("LOCAL  /  HTTP unavailable",true)
+else banner("LOCAL  /  Missing report token",true) end
+local function upload(r)
+    if not ready or r.test or r.source=="Sample" then return end
+    if not r.fruit then banner("LOCAL  /  Unknown mutation",true) return end
+    for attempt=1,4 do
+        if stopped or os.time()>=r.expiresAt then return end
+        banner("Sending  /  Attempt "..attempt)
+        local ok,res=pcall(send,{
+            Url="https://mutation-tracker.onrender.com/report",Method="POST",
+            Headers={Authorization="Bearer "..token,["Content-Type"]="application/json"},
+            Body=http:JSONEncode(r)
+        })
+        if stopped or os.time()>=r.expiresAt then return end
+        local code=ok and type(res)=="table" and tonumber(res.StatusCode)
+        if code==200 or code==201 then
+            local valid,body=pcall(function() return http:JSONDecode(res.Body) end)
+            if valid and type(body)=="table" and type(body.duplicate)=="boolean" then
+                banner(body.duplicate and "Already reported" or "Report accepted")
+                return
+            end
+        elseif code and code>=400 and code<500 and code~=429 and code~=408 then
+            banner("Rejected  /  HTTP "..code,true)
+            return
+        end
+        banner("Unconfirmed  /  "..tostring(code or "network"),true)
+        if attempt<4 then task.wait(({5,15,40})[attempt]) end
+    end
+end
 local cycle,preview,duplicates=nil,nil,0
 local function tickCycle()
     local current=math.floor(os.time()/300)*300
@@ -117,6 +156,7 @@ local function receive(source,raw,category)
         if seen[key] then duplicates=duplicates+1 return end
         seen[key]=true
         table.insert(rows,record)
+        task.spawn(upload,record)
         preview=nil
     end
     detail.Text=source.."  /  @"..player.Name.."\n"..record.message
