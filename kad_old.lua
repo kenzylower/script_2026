@@ -11,6 +11,15 @@ local Config = {
         ReporterUsername = "", -- Optional: only this Roblox username sends alerts across separate devices.
         Webhook = "https://discord.com/api/webhooks/1584222886531436624/_DwECsX5aHePlJt_VFbD2xWUILsf4Nx6_Bgir2P86otFF1rPf58CPC91916X0ztu5HbF",
     },
+    MutationServerHop = {
+        Enabled = true,
+        Mutations = {Glitched=true, Glitch=true, Divine=true, Nebula=true},
+        HopDelay = 2,
+        MaxAttempts = 5,
+        RetryDelay = 5,
+        TransferTimeout = 15,
+        KickIfFailed = true,
+    },
     ShowPoints = true,
     ServerHopAfterHarvest = true, -- Any TimePoints decrease on a non-main account.
     HarvestWebhook = "https://discord.com/api/webhooks/1568681241304113233/h-_gczi0ItwuGaP3epPEm-LcFLtAfIWcQp1HXPK_7sU-nmveLFHBRLM6roNYdPKhrSfS", -- Optional private EggHubWebhook.txt in the executor workspace.
@@ -60,6 +69,75 @@ local plr = game:GetService("Players").LocalPlayer
 if not plr then
     warn("LocalPlayer is unavailable; tutorial did not start.")
     return
+end
+
+-- Each hop loop keeps its own server cursor and recently tried destinations.
+local mutationLeaving = false
+local function newHopAttempt(active, origin, label, timeout)
+    local http = game:GetService("HttpService")
+    local service = game:GetService("TeleportService")
+    local base = "https://games.roblox.com/v1/games/" .. game.PlaceId
+        .. "/servers/Public?sortOrder=Asc&limit=100"
+    local cursor, tried = nil, {}
+    local function findServer()
+        local total, same, full, invalid, recent = 0, 0, 0, 0, 0
+        for page = 1, 3 do
+            if not active() then return end
+            local url = base .. (cursor and "&cursor=" .. http:UrlEncode(cursor) or "")
+            local ok, result = pcall(function()
+                return http:JSONDecode(game:HttpGet(url, true))
+            end)
+            if not ok or type(result) ~= "table" or type(result.data) ~= "table" then
+                cursor = nil
+                return nil, ok and "Server list missing data" or "HTTP or JSON lookup failed"
+            end
+            local choices = {}
+            for _, server in ipairs(result.data) do
+                total = total + 1
+                local id = server.id
+                local used, capacity = tonumber(server.playing), tonumber(server.maxPlayers)
+                if type(id) ~= "string" or id == "" or not used or not capacity then
+                    invalid = invalid + 1
+                elseif id == origin then
+                    same = same + 1
+                elseif used >= capacity then
+                    full = full + 1
+                elseif tried[id] and os.clock() < tried[id] then
+                    recent = recent + 1
+                else
+                    table.insert(choices, id)
+                end
+            end
+            cursor = type(result.nextPageCursor) == "string" and result.nextPageCursor ~= ""
+                and result.nextPageCursor or nil
+            if #choices > 0 then return choices[math.random(#choices)] end
+            if not cursor then break end
+        end
+        return nil, string.format("No destination (listed %d, current %d, full %d, invalid %d, recent %d)",
+            total, same, full, invalid, recent)
+    end
+
+    local function transfer(id)
+        tried[id] = os.clock() + 45
+        local failure
+        local connection = __run.connect(service.TeleportInitFailed, function(player, result, _, place)
+            if player == plr and place == game.PlaceId then failure = tostring(result) end
+        end)
+        print(label, "Joining another server")
+        local sent = pcall(function()
+            service:TeleportToPlaceInstance(game.PlaceId, id, plr)
+        end)
+        local deadline = os.clock() + timeout
+        while sent and not failure and active() and os.clock() < deadline do task.wait(0.5) end
+        connection:Disconnect()
+        return failure or (sent and "Still here after "..timeout.."s" or "Transfer request failed")
+    end
+
+    return function()
+        local id, why = findServer()
+        if not id or not active() then return why end
+        return transfer(id)
+    end
 end
 
 -- World fruit alerts run independently of the tutorial, trades and forest scans.
@@ -132,7 +210,7 @@ do
                 local valid,body=pcall(function() return http:JSONDecode(res.Body) end)
                 if valid and type(body)=="table" and type(body.duplicate)=="boolean" then
                     print("[Finder]",body.duplicate and "Already reported" or "Report accepted",report.mutation,report.fruit)
-                    return
+                    return true
                 end
             elseif code and code>=400 and code<500 and code~=429 and code~=408 then
                 warn("[Finder] Rejected",code)
@@ -186,7 +264,7 @@ do
             local code = ok and type(response)=="table" and tonumber(response.StatusCode)
             if code and code>=200 and code<300 then
                 print("[World alerts] Delivered",text)
-                return
+                return true
             end
             if not code or (code~=429 and code<500) or attempt==3 then
                 warn("[World alerts] Delivery unconfirmed",code or "HTTP error")
@@ -200,6 +278,40 @@ do
             task.wait(delay)
         end
     end
+    local function freeSlot(report,slot)
+        local opt=Config.MutationServerHop
+        if not opt.Enabled or not opt.Mutations[report.mutation] or mutationLeaving then return end
+        local function active()
+            if not live() or session.job=="" or game.JobId~=session.job
+                or plr.Name:lower()==Config.MainUsername:lower()
+                or os.time()>=report.cycleStart+300
+                or plr:GetAttribute("EggHubPendingHop")==session.job then return false end
+            local trade=env.EggHubTrade
+            return not (trade and (trade.inTrade or trade.walking
+                or (trade.hasPendingTrade and trade.hasPendingTrade())))
+        end
+        if not active() then return end
+        -- Coordinate different fruits reported in the same server and reset.
+        if not claim("vacancy_"..session.job:lower(),slot) or mutationLeaving or not active() then return end
+        mutationLeaving=true
+        local ok,err=pcall(function()
+            local attemptHop=newHopAttempt(active,session.job,"[Mutation]",opt.TransferTimeout)
+            task.wait(opt.HopDelay)
+            for attempt=1,opt.MaxAttempts do
+                if not active() then return end
+                print("[Mutation]",report.mutation,"hop attempt",attempt,"of",opt.MaxAttempts)
+                local sent,reason=pcall(attemptHop)
+                if not active() then return end
+                warn("[Mutation]",sent and reason or "Lookup or transfer failed")
+                if attempt<opt.MaxAttempts then task.wait(opt.RetryDelay) end
+            end
+            if opt.KickIfFailed and active() then
+                plr:Kick("Mutation reported. Could not switch servers after "..opt.MaxAttempts.." attempts.")
+            end
+        end)
+        mutationLeaving=false
+        if not ok then warn("[Mutation] Hop stopped",err) end
+    end
     local function receive(source,raw,_,category)
         if not live() then return end
         local text,key,pingEveryone,discord,report = parseSpawn(raw,category)
@@ -211,13 +323,21 @@ do
         end
         if session.seen[key]==slot then return end
         session.seen[key]=slot
+        local confirmed=0
+        local function confirmedDelivery(success)
+            if not success or not report or not discord then return end
+            confirmed=confirmed+1
+            if confirmed==2 then freeSlot(report,slot) end
+        end
         if report then
             report.source=source
             report.timestamp=receivedAt
             report.cycleStart=slot*300
-            task.spawn(sendReport,report)
+            task.spawn(function() confirmedDelivery(sendReport(report)) end)
         end
-        if discord then task.spawn(deliver,text,key,slot,receivedAt,pingEveryone) end
+        if discord then
+            task.spawn(function() confirmedDelivery(deliver(text,key,slot,receivedAt,pingEveryone)) end)
+        end
     end
     if live() then
         pcall(function()
@@ -261,7 +381,6 @@ do
         local listener
         local origin = game.JobId
         local http = game:GetService("HttpService")
-        local service = game:GetService("TeleportService")
         local function active()
             return env.EggHubHarvest == listener and plr.Parent ~= nil
                 and game.JobId == origin and leavingAfterHarvest()
@@ -289,71 +408,12 @@ do
             end
         end
 
-        local base = "https://games.roblox.com/v1/games/" .. game.PlaceId
-            .. "/servers/Public?sortOrder=Asc&limit=100"
-        local cursor, tried = nil, {}
-        local function findServer()
-            local total, same, full, invalid, recent = 0, 0, 0, 0, 0
-            for page = 1, 3 do
-                if not active() then return end
-                local url = base .. (cursor and "&cursor=" .. http:UrlEncode(cursor) or "")
-                local ok, result = pcall(function()
-                    return http:JSONDecode(game:HttpGet(url, true))
-                end)
-                if not ok or type(result) ~= "table" or type(result.data) ~= "table" then
-                    cursor = nil
-                    return nil, ok and "Server list missing data" or "HTTP or JSON lookup failed"
-                end
-                local choices = {}
-                for _, server in ipairs(result.data) do
-                    total = total + 1
-                    local id = server.id
-                    local used, capacity = tonumber(server.playing), tonumber(server.maxPlayers)
-                    if type(id) ~= "string" or id == "" or not used or not capacity then
-                        invalid = invalid + 1
-                    elseif id == origin then
-                        same = same + 1
-                    elseif used >= capacity then
-                        full = full + 1
-                    elseif tried[id] and os.clock() < tried[id] then
-                        recent = recent + 1
-                    else
-                        table.insert(choices, id)
-                    end
-                end
-                cursor = type(result.nextPageCursor) == "string" and result.nextPageCursor ~= ""
-                    and result.nextPageCursor or nil
-                if #choices > 0 then return choices[math.random(#choices)] end
-                if not cursor then break end
-            end
-            return nil, string.format("No destination (listed %d, current %d, full %d, invalid %d, recent %d)",
-                total, same, full, invalid, recent)
-        end
-
-        local function transfer(id)
-            tried[id] = os.clock() + 45
-            local failure
-            local connection = __run.connect(service.TeleportInitFailed, function(player, result, _, place)
-                if player == plr and place == game.PlaceId then failure = tostring(result) end
-            end)
-            print("[Harvest] Joining another server")
-            local sent = pcall(function()
-                service:TeleportToPlaceInstance(game.PlaceId, id, plr)
-            end)
-            local deadline = os.clock() + 30
-            while sent and not failure and active() and os.clock() < deadline do task.wait(0.5) end
-            connection:Disconnect()
-            return failure or (sent and "Still here after 30s" or "Transfer request failed")
-        end
+        local attemptHop = newHopAttempt(active, origin, "[Harvest]", 30)
         local function hop()
             local round = 0
             while active() do
                 round = round + 1
-                local ok, reason = pcall(function()
-                    local id, why = findServer()
-                    if not id or not active() then return why end
-                    return transfer(id)
-                end)
+                local ok, reason = pcall(attemptHop)
                 if not active() then return end
                 if not ok then reason = "Unexpected server hop error" end
                 local delay = math.min(60, 5 * 2 ^ math.min(round - 1, 4)) + math.random(0, 4)
@@ -379,6 +439,10 @@ do
             print("[Harvest] Watching TimePoints", previous or "waiting for balance")
         end
     end
+end
+
+local function leavingServer()
+    return mutationLeaving or leavingAfterHarvest()
 end
 
 local playerGui = plr:WaitForChild("PlayerGui")
@@ -819,7 +883,7 @@ local function startTrade(ticket)
         return tradeEnv.EggHubTrade == session and Config.AutoTrade == true
             and session.ticket == ticket and tutorialClear()
     end
-    if not eligible() or leavingAfterHarvest() then return end
+    if not eligible() or leavingServer() then return end
     local players = game:GetService("Players")
     local loadedAt = os.clock()
     local eggGame = game:GetService("ReplicatedStorage"):WaitForChild("EggGame", 15)
@@ -890,7 +954,7 @@ local function startTrade(ticket)
     local current
     local retryPending = false
     local function scheduleRetry()
-        if receiver or retryPending or leavingAfterHarvest() or not active() or plr:GetAttribute(statusKey) then return end
+        if receiver or retryPending or leavingServer() or not active() or plr:GetAttribute(statusKey) then return end
         retryPending = true
         local delay = retryDelay()
         task.delay(delay, function()
@@ -907,7 +971,7 @@ local function startTrade(ticket)
         end
     end
     local function enoughPoints()
-        if leavingAfterHarvest() then return false end
+        if leavingServer() then return false end
         local points = tonumber(plr:GetAttribute("TimePoints"))
         if points and points >= session.minimumPoints then
             stopWaitingForPoints()
@@ -1050,7 +1114,7 @@ local function startTrade(ticket)
     else
         local approachKey = "EggHubApproached_" .. tostring(mainId)
         function session.request()
-            if leavingAfterHarvest() then return end
+            if leavingServer() then return end
             if not active() or session.walking or session.inTrade or session.stopped or plr:GetAttribute(statusKey) then return end
             if alreadyTraded(plr.UserId) then
                 session.connection:Disconnect()
@@ -1229,7 +1293,7 @@ end
 local idleToken = {}
 tradeEnv.EggHubIdle = idleToken
 local function canChopIdle()
-    return tradeEnv.EggHubIdle == idleToken and plr.Parent and getStep() == nil and not leavingAfterHarvest()
+    return tradeEnv.EggHubIdle == idleToken and plr.Parent and getStep() == nil and not leavingServer()
         and not plr:GetAttribute("LocalTutorialRunning") and not tradeBusy()
 end
 
@@ -1316,7 +1380,7 @@ local function watchDripAdditions(zones)
 end
 
 local function refreshDripTargets()
-    if tradeEnv.EggHubIdle ~= idleToken or not plr.Parent or leavingAfterHarvest() then return end
+    if tradeEnv.EggHubIdle ~= idleToken or not plr.Parent or leavingServer() then return end
     local lobby = workspace:FindFirstChild("Lobby")
     local zones = lobby and lobby:FindFirstChild("TreeZones")
     local now = os.time()
