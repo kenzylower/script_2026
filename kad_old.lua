@@ -3,7 +3,7 @@ local Config = {
     WorldAlerts = {
         Enabled = true,
         AllMutations = true, -- Testing. Set false to use only the names below.
-        Mutations = {Glitched=true, Glitch=true, Nebula=true, Divine=true},
+        Mutations = {Glitched=true, Glitch=true, Nebula=true, Divine=true, Rainbow=true, Void=true},
         DuplicateSeconds = 30,
         Webhook = "https://discord.com/api/webhooks/1584222886531436624/_DwECsX5aHePlJt_VFbD2xWUILsf4Nx6_Bgir2P86otFF1rPf58CPC91916X0ztu5HbF",
     },
