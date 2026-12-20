@@ -3,6 +3,7 @@ local Config = {
     WorldAlerts = {
         Enabled = true,
         AllMutations = false, -- Testing. Set false to use only the names below.
+        PingEveryoneOnGlitched = true, -- Only Glitched, not Glitch or other mutations.
         Mutations = {Glitched=true, Glitch=true, Nebula=true, Divine=true},
         SharedDedup = true, -- One claim per fruit, zone and five-minute reset across a shared workspace.
         ReporterUsername = "", -- Optional: only this Roblox username sends alerts across separate devices.
@@ -91,7 +92,7 @@ do
             end
             if not allowed then return end
         end
-        return text,subject.."|"..zone
+        return text,subject.."|"..zone,cfg.PingEveryoneOnGlitched and (" "..subject.." "):find(" glitched ",1,true) ~= nil
     end
     local function claim(key,slot)
         if not cfg.SharedDedup or cfg.ReporterUsername~="" then return true end
@@ -120,15 +121,16 @@ do
         end
         return won
     end
-    local function deliver(text,key,slot,receivedAt)
+    local function deliver(text,key,slot,receivedAt,pingEveryone)
         local send = request or http_request or (syn and syn.request)
         if type(send)~="function" then warn("[World alerts] HTTP unavailable") return end
         if not claim(key,slot) then return end
         local http = game:GetService("HttpService")
         local content = text:sub(1,1500):gsub("@","(at)").."\nSent by @"..plr.Name
+            .."\nServer ID (JobId)\n```\n"..session.job.."\n```"
             .."\n<t:"..receivedAt..":d>  <t:"..receivedAt..":T>"
             .."\n"..string.rep("\226\148\128",24)
-        local payload = http:JSONEncode({content=content,allowed_mentions={parse={}}})
+        local payload = http:JSONEncode({content=(pingEveryone and "@everyone\n" or "")..content,allowed_mentions={parse=pingEveryone and {"everyone"} or {}}})
         for attempt=1,3 do
             if not live() then return end
             local ok,response = pcall(send,{Url=cfg.Webhook,Method="POST",
@@ -152,7 +154,7 @@ do
     end
     local function receive(raw,_,category)
         if not live() then return end
-        local text,key = parseSpawn(raw,category)
+        local text,key,pingEveryone = parseSpawn(raw,category)
         if not text then return end
         local receivedAt = os.time()
         local slot = math.floor(receivedAt/300)
@@ -161,7 +163,7 @@ do
         end
         if session.seen[key]==slot then return end
         session.seen[key]=slot
-        task.spawn(deliver,text,key,slot,receivedAt)
+        task.spawn(deliver,text,key,slot,receivedAt,pingEveryone)
     end
     if live() then
         pcall(function()
