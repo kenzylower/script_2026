@@ -2,9 +2,10 @@ local Config = {
     -- Private Discord destination. Do not publish this file.
     WorldAlerts = {
         Enabled = true,
-        AllMutations = true, -- Testing. Set false to use only the names below.
-        Mutations = {Glitched=true, Glitch=true, Nebula=true, Divine=true, Rainbow=true, Void=true},
-        DuplicateSeconds = 30,
+        AllMutations = false, -- Testing. Set false to use only the names below.
+        Mutations = {Glitched=true, Glitch=true, Nebula=true, Divine=true},
+        SharedDedup = true, -- One claim per fruit, zone and five-minute reset across a shared workspace.
+        ReporterUsername = "", -- Optional: only this Roblox username sends alerts across separate devices.
         Webhook = "https://discord.com/api/webhooks/1584222886531436624/_DwECsX5aHePlJt_VFbD2xWUILsf4Nx6_Bgir2P86otFF1rPf58CPC91916X0ztu5HbF",
     },
     ShowPoints = true,
@@ -67,6 +68,7 @@ do
     env.EggHubWorldFruitAlerts = session
     local function live()
         return cfg.Enabled and env.EggHubWorldFruitAlerts == session and plr.Parent ~= nil
+            and (cfg.ReporterUsername=="" or cfg.ReporterUsername:lower()==plr.Name:lower())
     end
     local function listen(signal,fn)
         table.insert(session.connections,signal:Connect(fn))
@@ -91,11 +93,42 @@ do
         end
         return text,subject.."|"..zone
     end
-    local function deliver(text)
+    local function claim(key,slot)
+        if not cfg.SharedDedup or cfg.ReporterUsername~="" then return true end
+        if type(readfile)~="function" or type(writefile)~="function" or type(isfile)~="function" then
+            warn("[World alerts] No shared file access. Set ReporterUsername to avoid duplicates.")
+            return true
+        end
+        -- Reuse a file for the same fruit and zone instead of creating files every reset.
+        local path="WorldFruit_"..key:gsub("[^a-z0-9]+","_"):sub(1,120)..".txt"
+        local token=tostring(slot).."|"..tostring(plr.UserId).."|"..game.JobId.."|"..tostring(os.clock())
+        task.wait(math.random(50,1500)/1000)
+        if not live() then return false end
+        local ok,won=pcall(function()
+            if isfile(path) then
+                local previous=tonumber(readfile(path):match("^(%d+)|"))
+                if previous and previous>=slot then return false end
+            end
+            writefile(path,token)
+            -- Let simultaneous writes settle before deciding which client should send.
+            task.wait(.35)
+            return readfile(path)==token
+        end)
+        if not ok then
+            warn("[World alerts] Shared claim failed. Set ReporterUsername for this executor.")
+            return false
+        end
+        return won
+    end
+    local function deliver(text,key,slot,receivedAt)
         local send = request or http_request or (syn and syn.request)
         if type(send)~="function" then warn("[World alerts] HTTP unavailable") return end
+        if not claim(key,slot) then return end
         local http = game:GetService("HttpService")
-        local payload = http:JSONEncode({content=(text:sub(1,1500):gsub("@","(at)")),allowed_mentions={parse={}}})
+        local content = text:sub(1,1500):gsub("@","(at)").."\nSent by @"..plr.Name
+            .."\n<t:"..receivedAt..":d>  <t:"..receivedAt..":T>"
+            .."\n"..string.rep("\226\148\128",24)
+        local payload = http:JSONEncode({content=content,allowed_mentions={parse={}}})
         for attempt=1,3 do
             if not live() then return end
             local ok,response = pcall(send,{Url=cfg.Webhook,Method="POST",
@@ -121,13 +154,14 @@ do
         if not live() then return end
         local text,key = parseSpawn(raw,category)
         if not text then return end
-        local now = os.clock()
+        local receivedAt = os.time()
+        local slot = math.floor(receivedAt/300)
         for id,at in pairs(session.seen) do
-            if now-at>=cfg.DuplicateSeconds then session.seen[id]=nil end
+            if at~=slot then session.seen[id]=nil end
         end
-        if session.seen[key] then return end
-        session.seen[key]=now
-        task.spawn(deliver,text)
+        if session.seen[key]==slot then return end
+        session.seen[key]=slot
+        task.spawn(deliver,text,key,slot,receivedAt)
     end
     if live() then
         pcall(function()
