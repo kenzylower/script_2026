@@ -153,6 +153,15 @@ render=function()
         if not here then btn.Activated:Connect(function() join(r) end) end
     end
 end
+-- First check just after the usual announcement, then catch delayed reports.
+local firstSync=10
+local function nextSync(now)
+    local start=now-now%300
+    if now<start+firstSync then return start+firstSync end
+    if now<start+15 then return start+15 end
+    if now<start+25 then return start+25 end
+    return start+300+firstSync
+end
 local busy,nextCheck,expiry=false,0,0
 local function sync()
     if stopped or busy or joining then return end
@@ -162,15 +171,14 @@ local function sync()
     if stopped then return end
     local now=os.time()
     busy=false
-    nextCheck=now+15
+    nextCheck=math.min(now+10,nextSync(now))
     if not data or type(data.mutations)~="table" or type(data.expiresAt)~="number" then
         status.Text=err or "Invalid response"
         return
     end
     if data.expiresAt<=now then status.Text="Expired response" return end
     expiry=data.expiresAt
-    local elapsed=now%300
-    nextCheck=elapsed<15 and expiry-285 or elapsed<25 and expiry-275 or expiry+15
+    nextCheck=nextSync(now)
     records={}
     local mark=false
     for _,r in ipairs(data.mutations) do
@@ -193,7 +201,7 @@ task.spawn(function()
         if expiry>0 and now>=expiry then
             records={} expiry=0 failed=nil clear()
             status.Text="New cycle"
-            nextCheck=now-now%300+15
+            nextCheck=math.max(now,now-now%300+firstSync)
         end
         footer.Text=string.format("Reset %d:%02d   /   Sync %ds",math.floor((300-now%300)/60),
             (300-now%300)%60,math.max(0,nextCheck-now))
