@@ -37,6 +37,7 @@ local Config = {
     AutoTrade = true, -- Main accepts anyone. Other accounts offer all points and chocolate.
     TradeStartSeconds = {10, 20}, -- Sender delay once the tutorial is clear.
     MinimumPoints = 21, -- Trial threshold.
+    UniqueServers = true, -- Register alts and relocate duplicates via Render.
     MainUsername = "GurbPj",
     -- Optional past trades from before this version, keyed by sender ID.
     -- Example entry inside the braces: [123456789] = true,
@@ -72,72 +73,60 @@ if not plr then
     return
 end
 
--- Each hop loop keeps its own server cursor and recently tried destinations.
-local mutationLeaving = false
-local function newHopAttempt(active, origin, label, timeout)
-    local http = game:GetService("HttpService")
-    local service = game:GetService("TeleportService")
-    local base = "https://games.roblox.com/v1/games/" .. game.PlaceId
-        .. "/servers/Public?sortOrder=Asc&limit=100"
-    local cursor, tried = nil, {}
-    local function findServer()
-        local total, same, full, invalid, recent = 0, 0, 0, 0, 0
-        for page = 1, 3 do
-            if not active() then return end
-            local url = base .. (cursor and "&cursor=" .. http:UrlEncode(cursor) or "")
-            local ok, result = pcall(function()
-                return http:JSONDecode(game:HttpGet(url, true))
-            end)
-            if not ok or type(result) ~= "table" or type(result.data) ~= "table" then
-                cursor = nil
-                return nil, ok and "Server list missing data" or "HTTP or JSON lookup failed"
-            end
-            local choices = {}
-            for _, server in ipairs(result.data) do
-                total = total + 1
-                local id = server.id
-                local used, capacity = tonumber(server.playing), tonumber(server.maxPlayers)
-                if type(id) ~= "string" or id == "" or not used or not capacity then
-                    invalid = invalid + 1
-                elseif id == origin then
-                    same = same + 1
-                elseif used >= capacity then
-                    full = full + 1
-                elseif tried[id] and os.clock() < tried[id] then
-                    recent = recent + 1
-                else
-                    table.insert(choices, id)
-                end
-            end
-            cursor = type(result.nextPageCursor) == "string" and result.nextPageCursor ~= ""
-                and result.nextPageCursor or nil
-            if #choices > 0 then return choices[math.random(#choices)] end
-            if not cursor then break end
+-- The public tracker owns discovery and reservations. No per-alt Roblox list polling.
+local mutationLeaving, relocating, hopBusy = false, false, false
+local function directory(action, target, onlyDuplicate)
+    if __run.closed or game.JobId=="" or plr.Name:lower()==Config.MainUsername:lower() then return end
+    local send=request or http_request or (syn and syn.request)
+    if type(send)~="function" then return end
+    local http=game:GetService("HttpService")
+    local ok,data=pcall(function()
+        local response=send({
+            Url="https://mutation-tracker.onrender.com/directory",Method="POST",
+            Headers={["Content-Type"]="application/json"},
+            Body=http:JSONEncode({action=action,account=plr.UserId,placeId=game.PlaceId,
+                serverId=game.JobId,target=target,onlyDuplicate=onlyDuplicate})
+        })
+        if tonumber(response.StatusCode)==200 then return http:JSONDecode(response.Body) end
+    end)
+    if ok and type(data)=="table" then return data end
+end
+local function newHopAttempt(active, origin, label, timeout, onlyDuplicate)
+    local service=game:GetService("TeleportService")
+    local function attempt()
+        local started=os.clock()
+        local reply=directory("reserve",nil,onlyDuplicate)
+        if not reply then return "Directory unavailable",false end
+        if reply.stay then return "Already unique",false end
+        local id=reply.target
+        if type(id)~="string" or #id~=36 or id==origin or not id:match("^[%x%-]+$") then
+            return "No fresh destination",false
         end
-        return nil, string.format("No destination (listed %d, current %d, full %d, invalid %d, recent %d)",
-            total, same, full, invalid, recent)
-    end
-
-    local function transfer(id)
-        tried[id] = os.clock() + 45
+        if not active() or game.JobId~=origin or os.clock()-started>10 then
+            if game.JobId==origin then directory("cancel",id) end
+            return "Reservation cancelled",false
+        end
         local failure
-        local connection = __run.connect(service.TeleportInitFailed, function(player, result, _, place)
-            if player == plr and place == game.PlaceId then failure = tostring(result) end
+        local connection=__run.connect(service.TeleportInitFailed,function(player,result,_,place)
+            if player==plr and place==game.PlaceId then failure=tostring(result) end
         end)
-        print(label, "Joining another server")
-        local sent = pcall(function()
-            service:TeleportToPlaceInstance(game.PlaceId, id, plr)
-        end)
-        local deadline = os.clock() + timeout
-        while sent and not failure and active() and os.clock() < deadline do task.wait(0.5) end
+        print(label,"Joining reserved server",id)
+        local deadline=os.clock()+timeout
+        local sent=pcall(function() service:TeleportToPlaceInstance(game.PlaceId,id,plr) end)
+        while sent and not failure and not __run.closed and plr.Parent and game.JobId==origin
+            and os.clock()<deadline do task.wait(0.5) end
         connection:Disconnect()
-        return failure or (sent and "Still here after "..timeout.."s" or "Transfer request failed")
+        if __run.closed or not plr.Parent or game.JobId~=origin then return "Transferred",false end
+        directory("failed",id)
+        return failure or (sent and "Still here after "..timeout.."s" or "Transfer request failed"),true
     end
-
     return function()
-        local id, why = findServer()
-        if not id or not active() then return why end
-        return transfer(id)
+        if hopBusy or not active() then return "Another hop pending",false end
+        hopBusy=true
+        local ok,reason,attempted=pcall(attempt)
+        hopBusy=false
+        if not ok then return "Directory or transfer error",false end
+        return reason,attempted
     end
 end
 
@@ -308,15 +297,18 @@ do
         local ok,err=pcall(function()
             local attemptHop=newHopAttempt(active,session.job,"[Mutation]",opt.TransferTimeout)
             task.wait(opt.HopDelay)
+            local failedTransfers=0
             for attempt=1,opt.MaxAttempts do
                 if not active() then return end
                 print("[Mutation]",report.mutation,"hop attempt",attempt,"of",opt.MaxAttempts)
-                local sent,reason=pcall(attemptHop)
+                local sent,reason,attempted=pcall(attemptHop)
+                if sent and attempted then failedTransfers=failedTransfers+1 end
                 if not active() then return end
                 warn("[Mutation]",sent and reason or "Lookup or transfer failed")
                 if attempt<opt.MaxAttempts then task.wait(opt.RetryDelay) end
             end
-            if opt.KickIfFailed and active() then
+            -- An empty pool or API outage alone must not disconnect the fleet.
+            if opt.KickIfFailed and failedTransfers==opt.MaxAttempts and active() then
                 plr:Kick("Mutation reported. Could not switch servers after "..opt.MaxAttempts.." attempts.")
             end
         end)
@@ -1239,6 +1231,38 @@ local function waitForTrade()
     while tradeBusy() do task.wait(0.25) end
 end
 
+-- Refresh ownership even through forest resets. Never relocate the main, an
+-- unfinished tutorial, a pending trade, or an account already leaving.
+if Config.UniqueServers and game.JobId~="" and plr.Name:lower()~=Config.MainUsername:lower() then
+    local origin=game.JobId
+    local function live()
+        return not __run.closed and plr.Parent~=nil and game.JobId==origin
+    end
+    local function movable()
+        return live() and not leavingServer() and not tradeBusy() and tutorialClear()
+            and not game:GetService("Players"):FindFirstChild(Config.MainUsername)
+    end
+    local moveDuplicate=newHopAttempt(movable,origin,"[Directory]",20,true)
+    task.spawn(function()
+        local lastStatus
+        while live() do
+            local started=os.clock()
+            local response=directory("heartbeat")
+            if not live() then break end
+            local status=not response and "Unavailable" or response.duplicate and "Duplicate" or "Registered"
+            if status~=lastStatus then print("[Directory]",status) lastStatus=status end
+            if response and response.duplicate and not hopBusy and movable() then
+                relocating=true
+                local ok,reason=pcall(moveDuplicate)
+                relocating=false
+                if live() then warn("[Directory]",ok and reason or "Could not relocate") end
+            end
+            local interval=response and not response.duplicate and 60 or 15
+            task.wait(math.max(5,interval-(os.clock()-started)))
+        end
+    end)
+end
+
 local startupToken = {}
 tradeEnv.EggHubStartup = startupToken
 local startupDeadline = os.clock() + 60
@@ -1304,7 +1328,7 @@ end
 local idleToken = {}
 tradeEnv.EggHubIdle = idleToken
 local function canChopIdle()
-    return tradeEnv.EggHubIdle == idleToken and plr.Parent and getStep() == nil and not leavingServer()
+    return not relocating and tradeEnv.EggHubIdle == idleToken and plr.Parent and getStep() == nil and not leavingServer()
         and not plr:GetAttribute("LocalTutorialRunning") and not tradeBusy()
 end
 
