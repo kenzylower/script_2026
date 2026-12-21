@@ -84,7 +84,7 @@ local function directory(action, target, onlyDuplicate)
         local response=send({
             Url="https://mutation-tracker.onrender.com/directory",Method="POST",
             Headers={["Content-Type"]="application/json"},
-            Body=http:JSONEncode({action=action,account=plr.UserId,placeId=game.PlaceId,
+            Body=http:JSONEncode({action=action,account=plr.UserId,username=plr.Name,placeId=game.PlaceId,
                 serverId=game.JobId,target=target,onlyDuplicate=onlyDuplicate})
         })
         if tonumber(response.StatusCode)==200 then return http:JSONDecode(response.Body) end
