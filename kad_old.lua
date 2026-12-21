@@ -6,14 +6,15 @@ local Config = {
         ReportToFinder = true, -- Alts publish username and server ID to the public tracker.
         FinderAllMutations = false, -- Set false to use the Discord mutation list.
         PingEveryoneOnGlitched = true, -- Only Glitched, not Glitch or other mutations.
-        Mutations = {Glitched=true, Glitch=true, Nebula=true, Divine=true},
+        Mutations = {Glitched=true, Glitch=true, Nebula=true, Divine=true, Astral=true, Giant=true},
+        GiantMinPercent = 1000, -- Inclusive fruit spawn threshold
         SharedDedup = true, -- One claim per fruit, zone and five-minute reset across a shared workspace.
         ReporterUsername = "", -- Optional: only this Roblox username sends alerts across separate devices.
         Webhook = "https://discord.com/api/webhooks/1584222886531436624/_DwECsX5aHePlJt_VFbD2xWUILsf4Nx6_Bgir2P86otFF1rPf58CPC91916X0ztu5HbF",
     },
     MutationServerHop = {
         Enabled = true,
-        Mutations = {Glitched=true, Glitch=true, Divine=true, Nebula=true},
+        -- Hop for any spawn confirmed by both Discord and Finder.
         HopDelay = 2,
         MaxAttempts = 5,
         RetryDelay = 5,
@@ -168,27 +169,37 @@ do
         if lower:find("hatched",1,true) then return end
         local start,subject,zone,tail = lower:match("^an? ()(.-) appeared in zone (%d+)()")
         if not zone or subject=="" then return end
-        local allowed = false
-        for name,enabled in pairs(cfg.Mutations) do
-            if enabled and (" "..subject.." "):find(" "..name:lower().." ",1,true) then
-                allowed = true
-                break
+        -- Parse the size separately so a plain Giant name never bypasses the minimum.
+        local size,offset=subject:match("^giant %+(%d+)%% ()")
+        if not size then size,offset=subject:match("^%+?(%d+)%% ()") end
+        local mutation,fruit,allowed
+        if size then
+            local percent=tonumber(size)
+            if percent<cfg.GiantMinPercent or offset>#subject then return end
+            mutation="Giant +"..percent.."%"
+            fruit=text:sub(start+offset-1,start+#subject-1)
+            allowed=cfg.Mutations.Giant
+        elseif subject:match("^giant ") then
+            return
+        else
+            for _,name in ipairs(known) do
+                if subject:sub(1,#name+1)==name:lower().." " then
+                    mutation=name
+                    fruit=text:sub(start+#name+1,start+#subject-1)
+                    allowed=cfg.Mutations[name]
+                    break
+                end
             end
         end
         local discord = cfg.AllMutations or allowed
         local report
-        if cfg.ReportToFinder and plr.Name:lower()~=Config.MainUsername:lower()
+        if mutation and cfg.ReportToFinder and plr.Name:lower()~=Config.MainUsername:lower()
             and (cfg.FinderAllMutations or allowed) then
-            for _,name in ipairs(known) do
-                if subject:sub(1,#name+1)==name:lower().." " then
-                    report = {
-                        mutation=name,fruit=text:sub(start+#name+1,start+#subject-1),
-                        zone=tonumber(zone),zoneName=text:sub(tail):match("^%s*%((.-)%)"),
-                        username=plr.Name,placeId=game.PlaceId,serverId=session.job,
-                    }
-                    break
-                end
-            end
+            report = {
+                mutation=mutation,fruit=fruit,
+                zone=tonumber(zone),zoneName=text:sub(tail):match("^%s*%((.-)%)"),
+                username=plr.Name,placeId=game.PlaceId,serverId=session.job,
+            }
         end
         if not discord and not report then return end
         local ping=cfg.PingEveryoneOnGlitched and (" "..subject.." "):find(" glitched ",1,true)~=nil
@@ -280,7 +291,7 @@ do
     end
     local function freeSlot(report,slot)
         local opt=Config.MutationServerHop
-        if not opt.Enabled or not opt.Mutations[report.mutation] or mutationLeaving then return end
+        if not opt.Enabled or mutationLeaving then return end
         local function active()
             if not live() or session.job=="" or game.JobId~=session.job
                 or plr.Name:lower()==Config.MainUsername:lower()
@@ -2043,10 +2054,20 @@ if not game:IsLoaded() then game.Loaded:Wait() end
 local player = game:GetService("Players").LocalPlayer
 local pg = player:WaitForChild("PlayerGui")
 local env = type(getgenv) == "function" and getgenv() or _G
+-- A manual execution already has the requested source. Never call the old
+-- panel's downloader here, since it could point to a different repository.
 local previous = env.KadResetPanel
 if not handoff and previous and previous.gui.Parent then
-    previous.reload()
-    return
+    local trade=env.EggHubTrade
+    if trade and (trade.inTrade or (trade.hasPendingTrade and trade.hasPendingTrade())) then
+        warn("[Kad] Finish trade before restarting")
+        return
+    end
+end
+if previous and previous.gui.Parent then previous.gui:Destroy() end
+env.KadResetPanel=nil
+for _,child in ipairs(pg:GetChildren()) do
+    if child.Name=="KadResetPanel" and child:IsA("ScreenGui") then child:Destroy() end
 end
 
 local rgb = Color3.fromRGB
@@ -2286,8 +2307,6 @@ gui.Destroying:Connect(function()
     for _,c in ipairs(listeners) do disconnect(c) end
     if env.KadResetPanel and env.KadResetPanel.gui==gui then env.KadResetPanel=nil end
 end)
-if handoff and previous and previous.gui.Parent then previous.gui:Destroy() end
-previous=nil
 reload(true)
 end
 
