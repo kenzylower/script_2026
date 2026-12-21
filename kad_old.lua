@@ -321,6 +321,10 @@ do
         if not text then return end
         local receivedAt = os.time()
         local slot = math.floor(receivedAt/300)
+        -- Local detection is independent of delivery, duplicate claims and teleport results.
+        if session.job~="" and session.job==game.JobId and (discord or report) then
+            plr:SetAttribute("KadFruitCycle",session.job.."|"..slot)
+        end
         for id,at in pairs(session.seen) do
             if at~=slot then session.seen[id]=nil end
         end
@@ -2125,9 +2129,11 @@ end
 local reset = label("RESET",.016,.06,.47,.88,rgb(6,31,37),true)
 round(reset)
 make("UIPadding",reset,{PaddingLeft=UDim.new(.06,0),PaddingRight=UDim.new(.06,0)})
-label("PTS",.505,.09,.18,.34,rgb(199,219,238)).Visible=Config.ShowPoints
+local ptsTitle=label("PTS",.505,.09,.18,.34,rgb(199,219,238))
+ptsTitle.Visible=Config.ShowPoints
 local points = label("Points",.691,.035,.295,.44,mint)
-label("CHOCO",.5,.55,.2,.33,rgb(241,171,116)).Visible=Config.ShowPoints
+local chocTitle=label("CHOCO",.5,.55,.2,.33,rgb(241,171,116))
+chocTitle.Visible=Config.ShowPoints
 local choco = label("Chocolate",.701,.52,.275,.42,rgb(255,222,190))
 local errorText = label("Status",0,1.08,1,.65,rgb(255,192,173))
 errorText.BackgroundTransparency=0
@@ -2142,6 +2148,7 @@ local function layout()
         math.max(1,math.min(s.Y-4,compact and 38 or 64)))
 end
 local lastStep
+local white=false
 local function update()
     points.Visible=Config.ShowPoints
     choco.Visible=Config.ShowPoints
@@ -2149,7 +2156,11 @@ local function update()
     lastStep=step or lastStep
     local done=player:GetAttribute("ClientLoaded")==true and step==nil
         and (lastStep==nil or lastStep=="Train")
-    points.TextColor3=done and rgb(255,225,76) or rgb(255,55,55)
+    if white then
+        points.TextColor3=done and rgb(12,33,53) or rgb(184,19,38)
+    else
+        points.TextColor3=done and rgb(255,225,76) or rgb(255,55,55)
+    end
     points.Text=tostring(player:GetAttribute("TimePoints") or "...")
     choco.Text=tostring(player:GetAttribute("Chocolate") or "...")
 end
@@ -2247,11 +2258,42 @@ local function clearOld()
 end
 local busy=false
 local serial=0
-local function paintPanel(background,accent)
+local function paintPanel(background,accent,fruit)
+    white=fruit==true
+    ptsTitle.TextColor3=white and rgb(34,57,76) or rgb(199,219,238)
+    chocTitle.TextColor3=white and rgb(130,61,18) or rgb(241,171,116)
+    choco.TextColor3=white and rgb(97,45,12) or rgb(255,222,190)
+    update()
     panel.BackgroundColor3=background
     outline.Color=accent
     reset.BackgroundColor3=accent
 end
+-- Keep the marker across RESET on the same player, never across servers or forest cycles.
+-- This clock runs outside the hub so a stalled request or failed hop cannot hold the color.
+local function fruitActive()
+    local marker=player:GetAttribute("KadFruitCycle")
+    if not marker then return false end
+    if game.JobId~="" and marker==game.JobId.."|"..math.floor(os.time()/300) then return true end
+    player:SetAttribute("KadFruitCycle",nil)
+    return false
+end
+local function refreshFruit(force)
+    if not gui.Parent then return end
+    local active=fruitActive()
+    if errorText.Visible or reset.Text=="GET..." then return end
+    if active and not white then
+        paintPanel(rgb(255,255,255),rgb(255,255,255),true)
+    elseif not active and (white or force==true) then
+        paintPanel(rgb(12,20,34),mint)
+    end
+end
+table.insert(listeners,player:GetAttributeChangedSignal("KadFruitCycle"):Connect(refreshFruit))
+task.spawn(function()
+    while gui.Parent do
+        refreshFruit()
+        task.wait(1)
+    end
+end)
 local function failed(message,err)
     reset.Text="RETRY"
     paintPanel(rgb(94,15,31),rgb(255,113,113))
@@ -2302,13 +2344,18 @@ local function reload(initial)
         handoff=nil
         env.KadManagedRun=run
         reset.Text="WAIT"
+        refreshFruit()
         run.onReady=function()
             if not gui.Parent or id~=serial or env.KadManagedRun~=run then return end
             reset.Text="RESET"
-            paintPanel(rgb(3,88,49),rgb(72,255,134))
+            if fruitActive() then
+                refreshFruit()
+            else
+                paintPanel(rgb(3,88,49),rgb(72,255,134))
+            end
             task.delay(5,function()
                 if gui.Parent and id==serial and env.KadManagedRun==run and not errorText.Visible then
-                    paintPanel(rgb(12,20,34),mint)
+                    refreshFruit(true)
                 end
             end)
         end
