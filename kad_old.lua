@@ -6,13 +6,13 @@ local Config = {
         ReportToFinder = true, -- Alts publish username and server ID to the public tracker.
         FinderAllMutations = false, -- Set false to use the Discord mutation list.
         PingEveryoneOnGlitched = true, -- Only Glitched, not Glitch or other mutations.
-        Mutations = {Glitched=true, Glitch=true, Nebula=true, Divine=true, Astral=true, Giant=true},
+        Mutations = {Glitched=true, Glitch=true, Nebula=true, Divine=true, Astral=false, Giant=true},
         GiantMinPercent = 1000, -- Inclusive fruit spawn threshold
         SharedDedup = true, -- One claim per fruit, zone and five-minute reset across a shared workspace.
         ReporterUsername = "", -- Optional: only this Roblox username sends alerts across separate devices.
         Webhook = "https://discord.com/api/webhooks/1584222886531436624/_DwECsX5aHePlJt_VFbD2xWUILsf4Nx6_Bgir2P86otFF1rPf58CPC91916X0ztu5HbF",
     },
-    DisconnectAfterMutation = true, -- Requires Discord and Finder confirmation.
+    DisconnectAfterMutation = true, -- Only when full, after Discord and Finder confirm.
     DisconnectAfterHarvest = true, -- Points dropped with the main present.
     DisconnectDelay = 2,
     ShowPoints = true,
@@ -64,7 +64,7 @@ if not plr then
     return
 end
 
-local mutationLeaving, disconnecting = false, false
+local disconnecting = false
 local function mainPresent()
     for _,p in ipairs(game:GetService("Players"):GetPlayers()) do
         if p.Name:lower()==Config.MainUsername:lower() then return true end
@@ -228,24 +228,54 @@ do
             task.wait(delay)
         end
     end
+    -- Slot eligibility only. Discord and Orbit still receive the normal reports.
+    local function eligibleForMain(report)
+        local zone=tonumber(report.zone)
+        if not zone or zone<4 or zone>27 or report.test then return false end
+        local name=report.mutation:lower()
+        local size=tonumber(name:match("^giant%s*%+?(%d+)%%$"))
+        return name:find("glitch",1,true)~=nil or name=="divine" or name=="nebula"
+            or (name=="astral" and cfg.Mutations.Astral==true) or (size or 0)>=1000
+    end
+    local players=game:GetService("Players")
+    local monitoredSlot,joinedSlot
+    listen(players.PlayerAdded,function(who)
+        if who.Name:lower()==Config.MainUsername:lower() then
+            joinedSlot=math.floor(os.time()/300)
+        end
+    end)
     local function freeSlot(report,slot)
-        if not Config.DisconnectAfterMutation or mutationLeaving or disconnecting then return end
-        local function active()
-            if not live() or session.job=="" or game.JobId~=session.job
-                or plr.Name:lower()==Config.MainUsername:lower()
-                or os.time()>=report.cycleStart+300
-                or plr:GetAttribute("EggHubPendingDisconnect")==session.job then return false end
+        if not Config.DisconnectAfterMutation or not eligibleForMain(report)
+            or monitoredSlot==slot or plr.Name:lower()==Config.MainUsername:lower() then return end
+        local function watching()
+            return live() and not disconnecting and session.job~="" and game.JobId==session.job
+                and math.floor(os.time()/300)==slot and joinedSlot~=slot and not mainPresent()
+                and plr:GetAttribute("EggHubPendingDisconnect")~=session.job
+        end
+        local function fullAndIdle()
+            local limit=tonumber(players.MaxPlayers)
+            if not limit or limit<=0 or #players:GetPlayers()<limit then return false end
             local trade=env.EggHubTrade
             return not (trade and (trade.inTrade or trade.walking
                 or (trade.hasPendingTrade and trade.hasPendingTrade())))
         end
-        if not active() then return end
-        -- Coordinate different fruits reported in the same server and reset.
-        if not claim("vacancy_"..session.job:lower(),slot) or mutationLeaving or not active() then return end
-        mutationLeaving=true
-        task.wait(Config.DisconnectDelay)
-        if active() then disconnectAlt(session.job,"Mutation reported to Discord and Finder.") end
-        mutationLeaving=false
+        if not watching() then return end
+        monitoredSlot=slot
+        if not claim("vacancy_"..session.job:lower(),slot) or not watching() then return end
+        print("[Mutation] Watching capacity for main until arrival or reset")
+        local fullSince
+        while watching() do
+            if fullAndIdle() then
+                fullSince=fullSince or os.clock()
+                if os.clock()-fullSince>=Config.DisconnectDelay and watching() and fullAndIdle() then
+                    disconnectAlt(session.job,"Mutation reported. Server full, freeing a slot for main.")
+                    return
+                end
+            else
+                fullSince=nil
+            end
+            task.wait(.5)
+        end
     end
     local function receive(source,raw,_,category)
         if not live() then return end
@@ -346,7 +376,7 @@ do
 end
 
 local function leavingServer()
-    return disconnecting or mutationLeaving or leavingAfterHarvest()
+    return disconnecting or leavingAfterHarvest()
 end
 
 local playerGui = plr:WaitForChild("PlayerGui")
