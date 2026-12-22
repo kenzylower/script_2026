@@ -12,18 +12,10 @@ local Config = {
         ReporterUsername = "", -- Optional: only this Roblox username sends alerts across separate devices.
         Webhook = "https://discord.com/api/webhooks/1584222886531436624/_DwECsX5aHePlJt_VFbD2xWUILsf4Nx6_Bgir2P86otFF1rPf58CPC91916X0ztu5HbF",
     },
-    MutationServerHop = {
-        Enabled = true,
-        -- Hop for any spawn confirmed by both Discord and Finder.
-        HopDelay = 2,
-        MaxAttempts = 5,
-        RetryDelay = 5,
-        TransferTimeout = 15,
-        KickIfFailed = true,
-    },
+    DisconnectAfterMutation = true, -- Requires Discord and Finder confirmation.
+    DisconnectAfterHarvest = true, -- Points dropped with the main present.
+    DisconnectDelay = 2,
     ShowPoints = true,
-    ServerHopAfterHarvest = true, -- Any TimePoints decrease on a non-main account.
-    HarvestWebhook = "https://discord.com/api/webhooks/1568681241304113233/h-_gczi0ItwuGaP3epPEm-LcFLtAfIWcQp1HXPK_7sU-nmveLFHBRLM6roNYdPKhrSfS", -- Optional private EggHubWebhook.txt in the executor workspace.
     HideAntiAFKBanner = true,
     PointsDisplaySeconds = 0, -- Keep visible when resizing. Set to 15 for startup only.
     IdleChop = true, -- Prioritize Drip in Zones 1-9, then random trees in Zones 1-3.
@@ -37,7 +29,7 @@ local Config = {
     AutoTrade = true, -- Main accepts anyone. Other accounts offer all points and chocolate.
     TradeStartSeconds = {10, 20}, -- Sender delay once the tutorial is clear.
     MinimumPoints = 21, -- Trial threshold.
-    UniqueServers = true, -- Register alts and relocate duplicates via Render.
+    OrbitHeartbeat = true, -- Report shared servers without moving or disconnecting alts.
     MainUsername = "GurbPj",
     -- Optional past trades from before this version, keyed by sender ID.
     -- Example entry inside the braces: [123456789] = true,
@@ -73,9 +65,26 @@ if not plr then
     return
 end
 
--- The public tracker owns discovery and reservations. No per-alt Roblox list polling.
-local mutationLeaving, relocating, hopBusy = false, false, false
-local function directory(action, target, onlyDuplicate)
+local mutationLeaving, disconnecting = false, false
+local function mainPresent()
+    for _,p in ipairs(game:GetService("Players"):GetPlayers()) do
+        if p.Name:lower()==Config.MainUsername:lower() then return true end
+    end
+    return false
+end
+local function disconnectAlt(origin,reason)
+    if disconnecting or __run.closed or not plr.Parent or game.JobId~=origin
+        or plr.Name:lower()==Config.MainUsername:lower() or plr.Name:lower()=="gurbpj" then return false end
+    disconnecting=true
+    print("[Alt] Disconnecting | "..reason)
+    local ok,err=pcall(function() plr:Kick(reason) end)
+    if not ok then
+        disconnecting=false
+        warn("[Alt] Disconnect failed",err)
+    end
+    return ok
+end
+local function heartbeat()
     if __run.closed or game.JobId=="" or plr.Name:lower()==Config.MainUsername:lower() then return end
     local send=request or http_request or (syn and syn.request)
     if type(send)~="function" then return end
@@ -84,50 +93,12 @@ local function directory(action, target, onlyDuplicate)
         local response=send({
             Url="https://mutation-tracker.onrender.com/directory",Method="POST",
             Headers={["Content-Type"]="application/json"},
-            Body=http:JSONEncode({action=action,account=plr.UserId,username=plr.Name,placeId=game.PlaceId,
-                serverId=game.JobId,target=target,onlyDuplicate=onlyDuplicate})
+            Body=http:JSONEncode({action="heartbeat",account=plr.UserId,username=plr.Name,placeId=game.PlaceId,
+                serverId=game.JobId})
         })
         if tonumber(response.StatusCode)==200 then return http:JSONDecode(response.Body) end
     end)
     if ok and type(data)=="table" then return data end
-end
-local function newHopAttempt(active, origin, label, timeout, onlyDuplicate)
-    local service=game:GetService("TeleportService")
-    local function attempt()
-        local started=os.clock()
-        local reply=directory("reserve",nil,onlyDuplicate)
-        if not reply then return "Directory unavailable",false end
-        if reply.stay then return "Already unique",false end
-        local id=reply.target
-        if type(id)~="string" or #id~=36 or id==origin or not id:match("^[%x%-]+$") then
-            return "No fresh destination",false
-        end
-        if not active() or game.JobId~=origin or os.clock()-started>10 then
-            if game.JobId==origin then directory("cancel",id) end
-            return "Reservation cancelled",false
-        end
-        local failure
-        local connection=__run.connect(service.TeleportInitFailed,function(player,result,_,place)
-            if player==plr and place==game.PlaceId then failure=tostring(result) end
-        end)
-        print(label,"Joining reserved server",id)
-        local deadline=os.clock()+timeout
-        local sent=pcall(function() service:TeleportToPlaceInstance(game.PlaceId,id,plr) end)
-        while sent and not failure and not __run.closed and plr.Parent and game.JobId==origin
-            and os.clock()<deadline do task.wait(0.5) end
-        connection:Disconnect()
-        if __run.closed or not plr.Parent or game.JobId~=origin then return "Transferred",false end
-        directory("failed",id)
-        return failure or (sent and "Still here after "..timeout.."s" or "Transfer request failed"),true
-    end
-    return function()
-        if hopBusy or not active() then return "Another hop pending",false end
-        hopBusy=true
-        local ok,reason,attempted=pcall(attempt)
-        hopBusy=false
-        if not ok then return "Directory or transfer error",false end
-        return reason,attempted
-    end
 end
 
 -- World fruit alerts run independently of the tutorial, trades and forest scans.
@@ -279,13 +250,12 @@ do
         end
     end
     local function freeSlot(report,slot)
-        local opt=Config.MutationServerHop
-        if not opt.Enabled or mutationLeaving then return end
+        if not Config.DisconnectAfterMutation or mutationLeaving or disconnecting then return end
         local function active()
             if not live() or session.job=="" or game.JobId~=session.job
                 or plr.Name:lower()==Config.MainUsername:lower()
                 or os.time()>=report.cycleStart+300
-                or plr:GetAttribute("EggHubPendingHop")==session.job then return false end
+                or plr:GetAttribute("EggHubPendingDisconnect")==session.job then return false end
             local trade=env.EggHubTrade
             return not (trade and (trade.inTrade or trade.walking
                 or (trade.hasPendingTrade and trade.hasPendingTrade())))
@@ -294,26 +264,9 @@ do
         -- Coordinate different fruits reported in the same server and reset.
         if not claim("vacancy_"..session.job:lower(),slot) or mutationLeaving or not active() then return end
         mutationLeaving=true
-        local ok,err=pcall(function()
-            local attemptHop=newHopAttempt(active,session.job,"[Mutation]",opt.TransferTimeout)
-            task.wait(opt.HopDelay)
-            local failedTransfers=0
-            for attempt=1,opt.MaxAttempts do
-                if not active() then return end
-                print("[Mutation]",report.mutation,"hop attempt",attempt,"of",opt.MaxAttempts)
-                local sent,reason,attempted=pcall(attemptHop)
-                if sent and attempted then failedTransfers=failedTransfers+1 end
-                if not active() then return end
-                warn("[Mutation]",sent and reason or "Lookup or transfer failed")
-                if attempt<opt.MaxAttempts then task.wait(opt.RetryDelay) end
-            end
-            -- An empty pool or API outage alone must not disconnect the fleet.
-            if opt.KickIfFailed and failedTransfers==opt.MaxAttempts and active() then
-                plr:Kick("Mutation reported. Could not switch servers after "..opt.MaxAttempts.." attempts.")
-            end
-        end)
+        task.wait(Config.DisconnectDelay)
+        if active() then disconnectAlt(session.job,"Mutation reported to Discord and Finder.") end
         mutationLeaving=false
-        if not ok then warn("[Mutation] Hop stopped",err) end
     end
     local function receive(source,raw,_,category)
         if not live() then return end
@@ -321,7 +274,7 @@ do
         if not text then return end
         local receivedAt = os.time()
         local slot = math.floor(receivedAt/300)
-        -- Local detection is independent of delivery, duplicate claims and teleport results.
+        -- Local detection is independent of delivery and duplicate claims.
         if session.job~="" and session.job==game.JobId and (discord or report) then
             plr:SetAttribute("KadFruitCycle",session.job.."|"..slot)
         end
@@ -372,8 +325,8 @@ end
 -- End world fruit alerts.
 
 local function leavingAfterHarvest()
-    return Config.ServerHopAfterHarvest and plr.Name:lower() ~= Config.MainUsername:lower()
-        and plr:GetAttribute("EggHubPendingHop") == game.JobId
+    return Config.DisconnectAfterHarvest and plr.Name:lower() ~= Config.MainUsername:lower()
+        and plr:GetAttribute("EggHubPendingDisconnect") == game.JobId
 end
 
 do
@@ -382,51 +335,16 @@ do
     if old then old:Disconnect() end
     env.EggHubHarvest = nil
     local main = Config.MainUsername
-    if Config.ServerHopAfterHarvest and type(main) == "string" and main ~= ""
+    if Config.DisconnectAfterHarvest and type(main) == "string" and main ~= ""
         and plr.Name:lower() ~= main:lower() then
         local previous = tonumber(plr:GetAttribute("TimePoints"))
         local listener
         local origin = game.JobId
-        local http = game:GetService("HttpService")
-        local function active()
-            return env.EggHubHarvest == listener and plr.Parent ~= nil
-                and game.JobId == origin and leavingAfterHarvest()
-        end
-        local function notify(reason)
-            if not active() or plr:GetAttribute("EggHubHopAlert") == origin then return end
-            local url = Config.HarvestWebhook
-            if url == "" and type(readfile) == "function" then
-                local ok, value = pcall(readfile, "EggHubWebhook.txt")
-                if ok and type(value) == "string" then url = value:match("^%s*(.-)%s*$") end
-            end
-            if not url:match("^https://discord%.com/api/webhooks/%d+/[%w_%-]+$") then return end
-            local send = request or http_request or (syn and syn.request)
-            if type(send) ~= "function" then warn("[Harvest] Discord HTTP unavailable") return end
-            plr:SetAttribute("EggHubHopAlert", origin)
-            local ok, response = pcall(send, {
-                Url = url, Method = "POST", Headers = {["Content-Type"] = "application/json"},
-                Body = http:JSONEncode({content = string.format(
-                    "Harvest alert | %s is still in the original server after 3 checks. %s. Retrying.",
-                    plr.Name, reason)})
-            })
-            local status = ok and type(response) == "table" and tonumber(response.StatusCode)
-            if not status or status < 200 or status >= 300 then
-                warn("[Harvest] Discord alert failed", status or "request error")
-            end
-        end
-
-        local attemptHop = newHopAttempt(active, origin, "[Harvest]", 30)
-        local function hop()
-            local round = 0
-            while active() do
-                round = round + 1
-                local ok, reason = pcall(attemptHop)
-                if not active() then return end
-                if not ok then reason = "Unexpected server hop error" end
-                local delay = math.min(60, 5 * 2 ^ math.min(round - 1, 4)) + math.random(0, 4)
-                warn("[Harvest] Check", round, reason, "retry in", delay, "seconds")
-                if round == 3 then task.spawn(notify, reason) end
-                task.wait(delay)
+        local function finishHarvest()
+            if env.EggHubHarvest~=listener or not leavingAfterHarvest() then return end
+            if not disconnectAlt(origin,"Harvest complete. Points decreased with main present.") and not disconnecting
+                and not __run.closed and game.JobId==origin then
+                plr:SetAttribute("EggHubPendingDisconnect",nil)
             end
         end
         listener = __run.connect(plr:GetAttributeChangedSignal("TimePoints"), function()
@@ -434,14 +352,14 @@ do
             if not balance or env.EggHubHarvest ~= listener then return end
             local before = previous
             previous = balance
-            if leavingAfterHarvest() or not before or balance >= before then return end
-            plr:SetAttribute("EggHubPendingHop", origin)
-            print("[Harvest] Points decreased", before, "->", balance, "server hopping in 2 seconds")
-            task.delay(2, hop)
+            if disconnecting or leavingAfterHarvest() or not before or balance >= before or not mainPresent() then return end
+            plr:SetAttribute("EggHubPendingDisconnect", origin)
+            print("[Harvest] Points decreased", before, "->", balance, "disconnect scheduled")
+            task.delay(Config.DisconnectDelay, finishHarvest)
         end)
         env.EggHubHarvest = listener
         if leavingAfterHarvest() then
-            task.delay(2, hop)
+            task.delay(Config.DisconnectDelay, finishHarvest)
         else
             print("[Harvest] Watching TimePoints", previous or "waiting for balance")
         end
@@ -449,7 +367,7 @@ do
 end
 
 local function leavingServer()
-    return mutationLeaving or leavingAfterHarvest()
+    return disconnecting or mutationLeaving or leavingAfterHarvest()
 end
 
 local playerGui = plr:WaitForChild("PlayerGui")
@@ -1235,33 +1153,21 @@ local function waitForTrade()
     while tradeBusy() do task.wait(0.25) end
 end
 
--- Refresh ownership even through forest resets. Never relocate the main, an
--- unfinished tutorial, a pending trade, or an account already leaving.
-if Config.UniqueServers and game.JobId~="" and plr.Name:lower()~=Config.MainUsername:lower() then
+-- Presence only. Sharing a server never triggers a disconnect.
+if Config.OrbitHeartbeat and game.JobId~="" and plr.Name:lower()~=Config.MainUsername:lower() then
     local origin=game.JobId
     local function live()
         return not __run.closed and plr.Parent~=nil and game.JobId==origin
     end
-    local function movable()
-        return live() and not leavingServer() and not tradeBusy() and tutorialClear()
-            and not game:GetService("Players"):FindFirstChild(Config.MainUsername)
-    end
-    local moveDuplicate=newHopAttempt(movable,origin,"[Directory]",20,true)
     task.spawn(function()
         local lastStatus
         while live() do
             local started=os.clock()
-            local response=directory("heartbeat")
+            local response=heartbeat()
             if not live() then break end
-            local status=not response and "Unavailable" or response.duplicate and "Duplicate" or "Registered"
+            local status=not response and "Unavailable" or response.duplicate and "Shared | staying" or "Registered"
             if status~=lastStatus then print("[Directory]",status) lastStatus=status end
-            if response and response.duplicate and not hopBusy and movable() then
-                relocating=true
-                local ok,reason=pcall(moveDuplicate)
-                relocating=false
-                if live() then warn("[Directory]",ok and reason or "Could not relocate") end
-            end
-            local interval=response and not response.duplicate and 60 or 15
+            local interval=response and 60 or 15
             task.wait(math.max(5,interval-(os.clock()-started)))
         end
     end)
@@ -1332,7 +1238,7 @@ end
 local idleToken = {}
 tradeEnv.EggHubIdle = idleToken
 local function canChopIdle()
-    return not relocating and tradeEnv.EggHubIdle == idleToken and plr.Parent and getStep() == nil and not leavingServer()
+    return tradeEnv.EggHubIdle == idleToken and plr.Parent and getStep() == nil and not leavingServer()
         and not plr:GetAttribute("LocalTutorialRunning") and not tradeBusy()
 end
 
@@ -2269,7 +2175,7 @@ local function paintPanel(background,accent,fruit)
     reset.BackgroundColor3=accent
 end
 -- Keep the marker across RESET on the same player, never across servers or forest cycles.
--- This clock runs outside the hub so a stalled request or failed hop cannot hold the color.
+-- This clock runs outside the hub so a stalled request or failed disconnect cannot hold the color.
 local function fruitActive()
     local marker=player:GetAttribute("KadFruitCycle")
     if not marker then return false end
