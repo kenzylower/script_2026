@@ -29,7 +29,6 @@ local Config = {
     AutoTrade = true, -- Main accepts anyone. Other accounts offer all points and chocolate.
     TradeStartSeconds = {10, 20}, -- Sender delay once the tutorial is clear.
     MinimumPoints = 21, -- Trial threshold.
-    OrbitHeartbeat = true, -- On arrival, then once per forest cycle via report or fallback.
     MainUsername = "GurbPj",
     -- Optional past trades from before this version, keyed by sender ID.
     -- Example entry inside the braces: [123456789] = true,
@@ -84,54 +83,6 @@ local function disconnectAlt(origin,reason)
     end
     return ok
 end
-local lastOrbitSlot=-1
-local function heartbeat()
-    if __run.closed or game.JobId=="" or plr.Name:lower()==Config.MainUsername:lower() then return end
-    local send=request or http_request or (syn and syn.request)
-    if type(send)~="function" then return end
-    local http=game:GetService("HttpService")
-    local ok,data=pcall(function()
-        local response=send({
-            Url="https://mutation-tracker.onrender.com/directory",Method="POST",
-            Headers={["Content-Type"]="application/json"},
-            Body=http:JSONEncode({action="heartbeat",account=plr.UserId,username=plr.Name,placeId=game.PlaceId,
-                serverId=game.JobId})
-        })
-        if tonumber(response.StatusCode)==200 then return http:JSONDecode(response.Body) end
-    end)
-    if ok and type(data)=="table" and type(data.duplicate)=="boolean" then return data end
-end
-
--- Give reset announcements 20 seconds to arrive before a standalone check-in.
--- A presence update never moves a player, even in a shared server.
-if Config.OrbitHeartbeat and game.JobId~="" and plr.Name:lower()~=Config.MainUsername:lower() then
-    local origin=game.JobId
-    local function live()
-        return not __run.closed and plr.Parent~=nil and game.JobId==origin
-    end
-    task.spawn(function()
-        local lastStatus
-        local joining=true
-        while live() do
-            local now=os.time()
-            local slot=math.floor(now/300)
-            if lastOrbitSlot<slot and (joining or now>=slot*300+20) then
-                local response=heartbeat()
-                if not live() then return end
-                local status=not response and "Unavailable" or response.duplicate and "Shared | staying" or "Registered"
-                if status~=lastStatus then print("[Directory]",status) lastStatus=status end
-                if response then lastOrbitSlot=math.max(lastOrbitSlot,slot) end
-            end
-            joining=false
-            local wake=(slot+1)*300+20
-            if lastOrbitSlot<slot then
-                wake=now<slot*300+20 and slot*300+20 or math.min(os.time()+15,wake)
-            end
-            task.wait(math.max(1,wake-os.time()))
-        end
-    end)
-end
-
 -- World fruit alerts run independently of the tutorial, trades and forest scans.
 do
     local cfg = Config.WorldAlerts
@@ -205,18 +156,12 @@ do
         for attempt=1,4 do
             if not live() or os.time()>=report.cycleStart+300 then return end
             local ok,res=pcall(send,{Url="https://mutation-tracker.onrender.com/report",Method="POST",
-                Headers={["Content-Type"]="application/json"},Body=payload})
+                Headers={["Content-Type"]="application/json",Prefer="return=minimal"},Body=payload})
             if not live() then return end
             local code=ok and type(res)=="table" and tonumber(res.StatusCode)
-            if code==200 or code==201 then
-                local valid,body=pcall(function() return http:JSONDecode(res.Body) end)
-                if valid and type(body)=="table" and type(body.duplicate)=="boolean" then
-                    if report.account and body.heartbeat==true then
-                        lastOrbitSlot=math.max(lastOrbitSlot,report.cycleStart/300)
-                    end
-                    print("[Finder]",body.duplicate and "Already reported" or "Report accepted",report.mutation,report.fruit)
-                    return true
-                end
+            if code==204 or code==201 or code==200 then
+                print("[Finder] Report delivered",report.mutation,report.fruit)
+                return true
             elseif code and code>=400 and code<500 and code~=429 and code~=408 then
                 warn("[Finder] Rejected",code)
                 return
@@ -324,7 +269,6 @@ do
             if confirmed==2 then freeSlot(report,slot) end
         end
         if report then
-            if Config.OrbitHeartbeat then report.account=plr.UserId end
             report.source=source
             report.timestamp=receivedAt
             report.cycleStart=slot*300
