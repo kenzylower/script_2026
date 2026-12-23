@@ -2218,7 +2218,7 @@ local testButton=label("TEST",0,1.09,.48,.68,rgb(255,255,255),true)
 testButton.BackgroundColor3=rgb(34,89,163)
 testButton.Visible=player.Name:lower()~=Config.MainUsername:lower()
 round(testButton)
-local result=label("Diagnostics",0,1.84,1,1.82,mint,true)
+local result=label("Diagnostics",0,1.84,1,2.05,mint,true)
 result.BackgroundColor3=rgb(11,25,44)
 result.TextWrapped=true
 result.Visible=false
@@ -2385,6 +2385,7 @@ local function failed(message,err)
     errorText.Visible=true
     warn("[Kad reset] "..tostring(err))
 end
+local nextTest=0
 local testId=0
 local function dismissTest()
     testId=testId+1
@@ -2403,35 +2404,69 @@ testButton.Activated:Connect(function()
     result.Visible=true
     local ok,healthy,detail=pcall(function() return session.check() end)
     if not ok then healthy,detail=false,"Listener unavailable" end
-    local network="Checking Orbit..."
-    local connected=false
+    local network="Orbit pending"
+    local webhook="Discord pending"
+    local connected,delivered=false,false
+    local http=game:GetService("HttpService")
     local function draw()
         if not active() then return end
-        result.TextColor3=healthy and connected and mint or rgb(255,195,110)
-        result.Text=table.concat({detail,network,session and session.lastSpawn or "No spawn seen",
+        result.TextColor3=healthy and connected and delivered and mint or rgb(255,195,110)
+        result.Text=table.concat({detail,webhook,network,session and session.lastSpawn or "No spawn seen",
             session and session.lastDelivery or "No POST yet"},"\n")
     end
     draw()
     task.spawn(function()
         while active() do task.wait(1) draw() end
     end)
+    if os.clock()<nextTest then
+        network="Wait "..math.ceil(nextTest-os.clock()).."s to retest"
+        webhook="No new messages"
+        draw()
+        return
+    end
+    nextTest=os.clock()+15
+    local testKey=http:GenerateGUID(false):lower()
+    local short=testKey:sub(1,8)
+    local send=request or http_request or (syn and syn.request)
+    local function post(url,payload)
+        if type(send)~="function" then return nil,"HTTP unavailable" end
+        local ok,res=pcall(function()
+            return send({Url=url,Method="POST",Headers={["Content-Type"]="application/json"},Body=http:JSONEncode(payload)})
+        end)
+        if not ok or type(res)~="table" then return nil,"network error" end
+        local code=tonumber(res.StatusCode)
+        if not code or code<200 or code>=300 then return nil,"HTTP "..tostring(code) end
+        return res
+    end
     task.delay(12,function()
-        if active() and network=="Checking Orbit..." then network="Orbit timeout" draw() end
+        if not active() then return end
+        if network=="Orbit pending" then network="Orbit timeout" end
+        if webhook=="Discord pending" then webhook="Discord timeout" end
+        draw()
     end)
     task.spawn(function()
-        local send=request or http_request or (syn and syn.request)
-        local success,status=pcall(function()
-            if type(send)~="function" then return "HTTP unavailable" end
-            local res=send({Url="https://mutation-tracker.onrender.com/mutations",Method="GET"})
-            if type(res)~="table" then return "No HTTP response" end
-            if tonumber(res.StatusCode)~=200 then return "Orbit HTTP "..tostring(res.StatusCode) end
-            local data=game:GetService("HttpService"):JSONDecode(res.Body)
-            if type(data.mutations)~="table" or type(data.now)~="number" then return "Invalid Orbit data" end
-            if math.abs(os.time()-data.now)>10 then return "Check clock / stale data" end
-            connected=true
-            return "Orbit OK | "..#data.mutations.." reports"
-        end)
-        if active() then network=success and status or "Orbit request failed" draw() end
+        local url=Config.WorldAlerts.Webhook
+        if type(url)~="string" or url=="" then webhook="Discord not configured" draw() return end
+        local res,err=post(url,{content="**[TEST] Orbit delivery check** • "..short
+            .."\nSent by @"..player.Name.." • "..detail
+            .."\nServer ID: "..game.JobId.."\n<t:"..os.time()..":F>\nNo live fruit or hop.\n────────────────────────",
+            allowed_mentions={parse={}}})
+        delivered=res~=nil
+        webhook=delivered and "Discord OK" or "Discord "..err
+        draw()
+    end)
+    task.spawn(function()
+        local res,err=post("https://mutation-tracker.onrender.com/report",
+            {test=true,source="PanelTest",id=testKey,username=player.Name,serverId=game.JobId,placeId=game.PlaceId})
+        if res then
+            local valid,receipt=pcall(function() return http:JSONDecode(res.Body) end)
+            connected=valid and type(receipt)=="table" and receipt.test==true and receipt.id==testKey
+                and receipt.username==player.Name
+            network=connected and "Orbit OK | "..short or "Orbit receipt invalid"
+        else
+            network="Orbit "..err
+        end
+        draw()
     end)
 end)
 local function reload(initial)

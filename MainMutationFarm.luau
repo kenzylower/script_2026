@@ -181,6 +181,35 @@ task.spawn(function()
         end
     end
 end)
+-- Read diagnostics on normal Orbit syncs. A test is never a farm target.
+local testBanner=Instance.new("TextLabel")
+testBanner.Name="OrbitTest"
+testBanner.Size=UDim2.new(1,-74,0,25)
+testBanner.Position=UDim2.new(0,0,1,2)
+testBanner.BackgroundColor3=Color3.fromRGB(56,55,144)
+testBanner.TextColor3=Color3.new(1,1,1)
+testBanner.Font=Enum.Font.GothamBold
+testBanner.TextScaled=true
+testBanner.Visible=false
+testBanner.Parent=box
+Instance.new("UICorner",testBanner)
+Instance.new("UITextSizeConstraint",testBanner).MaxTextSize=14
+local lastTestId
+local function showTests(data)
+    if stopped or type(data)~="table" or type(data.tests)~="table" then return end
+    local item=data.tests[1]
+    if type(item)~="table" or item.test~=true or type(item.id)~="string"
+        or type(item.username)~="string" or lastTestId==item.id then return end
+    lastTestId=item.id
+    local text="TEST | @"..item.username.." | "..item.id:sub(1,8)
+    if #data.tests>1 then text=text.." (+"..(#data.tests-1)..")" end
+    testBanner.Text=text
+    testBanner.Visible=true
+    print("[Orbit]",text)
+    task.delay(20,function()
+        if not stopped and lastTestId==item.id then testBanner.Visible=false end
+    end)
+end
 local function api(path,data)
     if type(send)~="function" then return nil,"HTTP unavailable" end
     local options={Url=url..path,Method=data and "POST" or "GET",
@@ -347,6 +376,7 @@ local function watchPlayers()
     while not stopped and gui.Parent do
         local root=carryingFruit() and avatar()
         proximity.Visible=carryingFruit()
+        testBanner.Position=UDim2.new(0,0,1,proximity.Visible and 77 or 2)
         local seen,nearest,dist,count={},nil,math.huge,0
         if root then
             for _,body in ipairs(otherBodies(root.Position)) do
@@ -1333,6 +1363,7 @@ local function loop()
             end
         else
             local data,err=api("/mutations")
+            showTests(data)
             if data and type(data.harvestEpoch)=="string" then syncHarvests(data.harvestEpoch) end
             if stopped then return end
             local r,summary=choose(data)
