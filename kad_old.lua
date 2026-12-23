@@ -12,6 +12,8 @@ local Config = {
         ReporterUsername = "", -- Optional: only this Roblox username sends alerts across separate devices.
         Webhook = "https://discord.com/api/webhooks/1584222886531436624/_DwECsX5aHePlJt_VFbD2xWUILsf4Nx6_Bgir2P86otFF1rPf58CPC91916X0ztu5HbF",
     },
+    OrbitMonitor = true, -- On arrival, then once per forest cycle.
+    MoveDuplicateAlts = true, -- Keeper stays. Never moves the main.
     DisconnectAfterMutation = true, -- Only when full, after Discord and Finder confirm.
     DisconnectAfterHarvest = true, -- Points dropped with the main present.
     DisconnectDelay = 2,
@@ -172,29 +174,84 @@ do
         end
         return true,"Listening "..count.."/3 | Filters OK"
     end
-    local function sendReport(report)
+    -- Only read back active reports after a matching spawn. No heartbeat.
+    local function sendReport(report,delivery)
         local send=request or http_request or (syn and syn.request)
-        session.lastDelivery="POST pending"
-        if type(send)~="function" then session.lastDelivery="HTTP unavailable" warn("[Finder] HTTP unavailable") return end
+        local function status(message)
+            delivery.status=message
+            if session.latest==delivery then session.lastDelivery=message end
+        end
+        if type(send)~="function" then status("HTTP unavailable") return end
         local http=game:GetService("HttpService")
         local payload=http:JSONEncode(report)
-        for attempt=1,4 do
-            if not live() or os.time()>=report.cycleStart+300 then return end
-            local ok,res=pcall(send,{Url="https://mutation-tracker.onrender.com/report",Method="POST",
-                Headers={["Content-Type"]="application/json",Prefer="return=minimal"},Body=payload})
-            if not live() then return end
-            local code=ok and type(res)=="table" and tonumber(res.StatusCode)
-            session.lastDelivery="POST "..tostring(code or "network error")
-            if code==204 or code==201 or code==200 then
-                print("[Finder] Report delivered",report.mutation,report.fruit)
-                return true
-            elseif code and code>=400 and code<500 and code~=429 and code~=408 then
-                warn("[Finder] Rejected",code)
-                return
-            end
-            if attempt<4 then task.wait(({5,15,40})[attempt]) end
+        local base="https://mutation-tracker.onrender.com"
+        local expiry=report.cycleStart+300
+        local function current()
+            return live() and not __run.closed and game.JobId==report.serverId and os.time()<expiry
         end
-        warn("[Finder] Delivery unconfirmed")
+        local function fetch(options)
+            local ok,res=pcall(send,options)
+            if not ok or type(res)~="table" then return nil end
+            local valid,body=pcall(function() return http:JSONDecode(res.Body) end)
+            return tonumber(res.StatusCode),valid and type(body)=="table" and body or nil
+        end
+        local function canonical(value)
+            local name=tostring(value):lower()
+            if name=="glitch" then return "glitched" end
+            return name
+        end
+        local function matches(row)
+            return type(row)=="table" and not row.test and row.cycleStart==report.cycleStart
+                and row.placeId==report.placeId and row.zone==report.zone
+                and tostring(row.serverId):lower()==report.serverId:lower()
+                and canonical(row.mutation)==canonical(report.mutation)
+                and tostring(row.fruit):lower()==report.fruit:lower()
+        end
+        local receipt,reason
+        for attempt=1,4 do
+            if not current() then status("Expired / stopped") return end
+            if not receipt then
+                status("POST "..attempt.."/4")
+                local code,body=fetch({Url=base.."/report",Method="POST",
+                    Headers={["Content-Type"]="application/json",Prefer="return=representation"},Body=payload})
+                if not current() then status("Expired / stopped") return end
+                if code and code>=400 and code<500 and code~=429 and code~=408 then
+                    status("Rejected "..code.." "..tostring(body and body.error or ""))
+                    warn("[Finder]",delivery.status)
+                    return
+                end
+                if (code==200 or code==201) and body and body.expiresAt==expiry
+                    and type(body.duplicate)=="boolean" then
+                    receipt=body.duplicate and "Duplicate" or "New"
+                    if matches(body.stored) then
+                        status("Verified | "..receipt)
+                        print("[Finder]",delivery.status,report.mutation,report.fruit,report.zone)
+                        return true
+                    end
+                end
+                reason="POST "..tostring(code or "error")
+            end
+            -- A timed-out POST can still have been stored. Check before resending.
+            local code,data=fetch({Url=base.."/mutations",Method="GET",Headers={["Cache-Control"]="no-cache"}})
+            if not current() then status("Expired / stopped") return end
+            if code==200 and data and data.cycleStart==report.cycleStart and type(data.mutations)=="table" then
+                for _,row in ipairs(data.mutations) do
+                    if matches(row) then
+                        status("Verified | "..(receipt or "Found"))
+                        print("[Finder]",delivery.status,report.mutation,report.fruit,report.zone)
+                        return true
+                    end
+                end
+                reason=receipt and "Missing from list" or reason.." | missing"
+                receipt=nil
+            else
+                reason="Read "..tostring(code or "error")
+            end
+            status(reason.." "..attempt.."/4")
+            if attempt<4 then task.wait(math.min(({2,5,12})[attempt],math.max(0,expiry-os.time()))) end
+        end
+        status("Unconfirmed | "..reason)
+        warn("[Finder]",delivery.status,report.mutation,report.fruit)
     end
     local function claim(key,slot)
         if not cfg.SharedDedup or cfg.ReporterUsername~="" then return true end
@@ -223,12 +280,15 @@ do
         end
         return won
     end
-    local function deliver(text,key,slot,receivedAt,pingEveryone)
+    local function deliver(text,key,slot,receivedAt,pingEveryone,delivery)
         local send = request or http_request or (syn and syn.request)
         if type(send)~="function" then warn("[World alerts] HTTP unavailable") return end
         if not claim(key,slot) then return end
         local http = game:GetService("HttpService")
+        if not live() then return end
+        local receipt=delivery and (delivery.finished and delivery.status or "Pending | check TEST") or "Not requested"
         local content = text:sub(1,1500):gsub("@","(at)").."\nSent by @"..plr.Name
+            .."\nOrbit: "..receipt.." • Z"..(delivery and tostring(delivery.zone) or "?")
             .."\nServer ID (JobId)\n```\n"..session.job.."\n```"
             .."\n<t:"..receivedAt..":d>  <t:"..receivedAt..":T>"
             .."\n"..string.rep("\226\148\128",24)
@@ -270,6 +330,8 @@ do
             joinedSlot=math.floor(os.time()/300)
         end
     end)
+    -- Account check-ins are independent of the real-time fruit listener.
+    local protectedSlot
     local function freeSlot(report,slot)
         if not Config.DisconnectAfterMutation or not eligibleForMain(report)
             or monitoredSlot==slot or plr.Name:lower()==Config.MainUsername:lower() then return end
@@ -321,6 +383,7 @@ do
         end
         if session.seen[key]==slot then return end
         session.seen[key]=slot
+        local delivery
         local confirmed=0
         local function confirmedDelivery(success)
             if not success or not report or not discord then return end
@@ -328,13 +391,26 @@ do
             if confirmed==2 then freeSlot(report,slot) end
         end
         if report then
+            if eligibleForMain(report) then protectedSlot=slot end
             report.source=source
             report.timestamp=receivedAt
             report.cycleStart=slot*300
-            task.spawn(function() confirmedDelivery(sendReport(report)) end)
+            delivery={status="Pending",zone=report.zone}
+            session.latest=delivery
+            session.lastDelivery="Pending"
+            task.spawn(function()
+                local ok,verified=pcall(sendReport,report,delivery)
+                if not ok then
+                    delivery.status="Report error"
+                    if session.latest==delivery then session.lastDelivery=delivery.status end
+                    warn("[Finder] Report error")
+                end
+                delivery.finished=true
+                confirmedDelivery(ok and verified)
+            end)
         end
         if discord then
-            task.spawn(function() confirmedDelivery(deliver(text,key,slot,receivedAt,pingEveryone)) end)
+            task.spawn(function() confirmedDelivery(deliver(text,key,slot,receivedAt,pingEveryone,delivery)) end)
         end
     end
     if live() then
@@ -358,6 +434,79 @@ do
         local folder=egg and egg:FindFirstChild("Remotes")
         if folder then for _,obj in ipairs(folder:GetChildren()) do watch(obj) end end
         print("[World alerts] Listening continuously","Discord and Finder filters loaded")
+    end
+    -- Directory worker
+    if Config.OrbitMonitor and plr.Name:lower()~=Config.MainUsername:lower() and session.job~="" then
+        local function active()
+            return not __run.closed and not disconnecting and plr.Parent~=nil and game.JobId==session.job
+                and env.EggHubWorldFruitAlerts==session
+        end
+        local function canMove()
+            if not active() or not Config.MoveDuplicateAlts or mainPresent()
+                or protectedSlot==math.floor(os.time()/300)
+                or plr:GetAttribute("KadFruitCycle")==session.job.."|"..math.floor(os.time()/300)
+                or plr:GetAttribute("EggHubPendingDisconnect")==session.job
+                or plr:GetAttribute("ClientLoaded")~=true or plr:GetAttribute("TutorialStep")~=nil then return false end
+            local trade=env.EggHubTrade
+            return not (trade and (trade.inTrade or trade.walking or (trade.hasPendingTrade and trade.hasPendingTrade())))
+        end
+        local function directory(action,target)
+            local send=request or http_request or (syn and syn.request)
+            if type(send)~="function" or not active() then return end
+            local ok,data=pcall(function()
+                local http=game:GetService("HttpService")
+                local res=send({Url="https://mutation-tracker.onrender.com/directory",Method="POST",
+                    Headers={["Content-Type"]="application/json"},
+                    Body=http:JSONEncode({action=action,account=plr.UserId,username=plr.Name,placeId=game.PlaceId,
+                        serverId=session.job,onlyDuplicate=true,target=target})})
+                if tonumber(res.StatusCode)==200 then return http:JSONDecode(res.Body) end
+            end)
+            if ok and type(data)=="table" then return data end
+        end
+        local function moveExtra()
+            local start=os.clock()
+            local reply=directory("reserve")
+            if not reply or reply.stay or reply.wait then return end
+            local id=reply.target
+            if type(id)~="string" or #id~=36 or not id:match("^[%x%-]+$") or id==session.job then return end
+            if not canMove() or os.clock()-start>25 then directory("cancel",id) return end
+            local service=game:GetService("TeleportService")
+            local failed=false
+            local conn=__run.connect(service.TeleportInitFailed,function(who,_,_,place)
+                if who==plr and place==game.PlaceId then failed=true end
+            end)
+            local deadline=os.clock()+25
+            local sent=pcall(function()
+                if not canMove() then return end
+                print("[Orbit] Shared server | moving extra alt")
+                service:TeleportToPlaceInstance(game.PlaceId,id,plr)
+            end)
+            while active() and sent and not failed and os.clock()<deadline do task.wait(.5) end
+            conn:Disconnect()
+            if active() then directory("failed",id) end
+        end
+        task.spawn(function()
+            local lastSlot
+            while active() do
+                local now=os.time()
+                local slot=math.floor(now/300)
+                local offset=24+plr.UserId%45
+                if lastSlot==nil or (slot~=lastSlot and now%300>=offset) then
+                    lastSlot=slot
+                    local result=directory("heartbeat")
+                    if not active() then return end
+                    if not result then
+                        warn("[Orbit] Check-in failed | retry next cycle")
+                    elseif result.duplicate and Config.MoveDuplicateAlts then
+                        print("[Orbit] Shared server | checking availability")
+                        -- Local checks only. No directory polling while busy.
+                        while active() and not canMove() and math.floor(os.time()/300)==slot do task.wait(2) end
+                        if canMove() and math.floor(os.time()/300)==slot then moveExtra() end
+                    end
+                end
+                if active() then task.wait(math.max(1,math.min(300,(lastSlot+1)*300+offset-os.time()))) end
+            end
+        end)
     end
 end
 -- End world fruit alerts.
