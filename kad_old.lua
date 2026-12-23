@@ -6,8 +6,8 @@ local Config = {
         ReportToFinder = true, -- Alts publish username and server ID to the public tracker.
         FinderAllMutations = false, -- Set false to use the Discord mutation list.
         PingEveryoneOnGlitched = true, -- Only Glitched, not Glitch or other mutations.
-        Mutations = {Glitched=true, Glitch=true, Nebula=true, Divine=true, Astral=false, Giant=true},
-        GiantMinPercent = 1000, -- Inclusive fruit spawn threshold
+        Mutations = {Glitched=true, Glitch=true, Nebula=true, Divine=true, Astral=true, Giant=true},
+        GiantMinPercent = 900, GiantLowMax = 980, GiantHighMin = 990, GiantMaxPercent = 1000,
         SharedDedup = true, -- One claim per fruit, zone and five-minute reset across a shared workspace.
         ReporterUsername = "", -- Optional: only this Roblox username sends alerts across separate devices.
         Webhook = "https://discord.com/api/webhooks/1584222886531436624/_DwECsX5aHePlJt_VFbD2xWUILsf4Nx6_Bgir2P86otFF1rPf58CPC91916X0ztu5HbF",
@@ -103,6 +103,10 @@ do
     local known = {"Dark Matter","Candy Cane","Glitched","Glitch","Divine","Nebula","Astral",
         "Void","Frozen","Volcanic","Rainbow","Diamond","Toxic","Gold","Chocolate","Electric",
         "Bloom","Wet","Shiny"}
+    local function allowedGiant(size)
+        return size~=nil and ((size>=cfg.GiantMinPercent and size<=cfg.GiantLowMax)
+            or (size>=cfg.GiantHighMin and size<=cfg.GiantMaxPercent))
+    end
     local function parseSpawn(raw,category)
         if category=="Pet" or type(raw)~="string" then return end
         local text = raw:gsub("<.->",""):gsub("&amp;","&"):gsub("&nbsp;"," "):gsub("%s+"," ")
@@ -117,7 +121,7 @@ do
         local mutation,fruit,allowed
         if size then
             local percent=tonumber(size)
-            if percent<cfg.GiantMinPercent or offset>#subject then return end
+            if not allowedGiant(percent) or offset>#subject then return end
             mutation="Giant +"..percent.."%"
             fruit=text:sub(start+offset-1,start+#subject-1)
             allowed=cfg.Mutations.Giant
@@ -235,7 +239,7 @@ do
         local name=report.mutation:lower()
         local size=tonumber(name:match("^giant%s*%+?(%d+)%%$"))
         return name:find("glitch",1,true)~=nil or name=="divine" or name=="nebula"
-            or (name=="astral" and cfg.Mutations.Astral==true) or (size or 0)>=1000
+            or (name=="astral" and cfg.Mutations.Astral==true) or allowedGiant(size)
     end
     local players=game:GetService("Players")
     local monitoredSlot,joinedSlot
