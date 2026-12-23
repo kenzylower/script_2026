@@ -98,7 +98,9 @@ do
             and (cfg.ReporterUsername=="" or cfg.ReporterUsername:lower()==plr.Name:lower())
     end
     local function listen(signal,fn)
-        table.insert(session.connections,__run.connect(signal, fn))
+        local c=__run.connect(signal,fn)
+        table.insert(session.connections,c)
+        return c
     end
     local known = {"Dark Matter","Candy Cane","Glitched","Glitch","Divine","Nebula","Astral",
         "Void","Frozen","Volcanic","Rainbow","Diamond","Toxic","Gold","Chocolate","Electric",
@@ -152,9 +154,28 @@ do
         return text,subject.."|"..zone,ping,discord,report
     end
     -- Render deduplicates by server. Discord's shared file claim is intentionally separate.
+    local channels={}
+    session.lastSpawn="No spawn seen"
+    session.lastDelivery="No POST yet"
+    session.check=function()
+        local count=0
+        for _,c in pairs(channels) do if c.Connected then count=count+1 end end
+        if not live() or __run.closed or count==0 then return false,"Listener offline" end
+        if session.job=="" or game.JobId~=session.job then return false,"Server ID missing" end
+        for _,name in ipairs({"Glitched","Giant +990%","Divine","Nebula","Giant +980%","Astral","Giant +985%"}) do
+            local _,_,_,discord,r=parseSpawn("A "..name.." Apple appeared in Zone 5 (Test)!")
+            if name=="Giant +985%" then
+                if r or discord then return false,"Gap filter failed" end
+            elseif not r or not discord or r.mutation~=name or r.zone~=5 or r.fruit~="Apple" then
+                return false,"Filter failed: "..name
+            end
+        end
+        return true,"Listening "..count.."/3 | Filters OK"
+    end
     local function sendReport(report)
         local send=request or http_request or (syn and syn.request)
-        if type(send)~="function" then warn("[Finder] HTTP unavailable") return end
+        session.lastDelivery="POST pending"
+        if type(send)~="function" then session.lastDelivery="HTTP unavailable" warn("[Finder] HTTP unavailable") return end
         local http=game:GetService("HttpService")
         local payload=http:JSONEncode(report)
         for attempt=1,4 do
@@ -163,6 +184,7 @@ do
                 Headers={["Content-Type"]="application/json",Prefer="return=minimal"},Body=payload})
             if not live() then return end
             local code=ok and type(res)=="table" and tonumber(res.StatusCode)
+            session.lastDelivery="POST "..tostring(code or "network error")
             if code==204 or code==201 or code==200 then
                 print("[Finder] Report delivered",report.mutation,report.fruit)
                 return true
@@ -284,6 +306,9 @@ do
     local function receive(source,raw,_,category)
         if not live() then return end
         local text,key,pingEveryone,discord,report = parseSpawn(raw,category)
+        if type(raw)=="string" and raw:lower():find("appeared in zone",1,true) then
+            session.lastSpawn=source.." | "..(report and report.mutation or "filtered")
+        end
         if not text then return end
         local receivedAt = os.time()
         local slot = math.floor(receivedAt/300)
@@ -314,7 +339,7 @@ do
     end
     if live() then
         pcall(function()
-            listen(game:GetService("TextChatService").MessageReceived,function(msg)
+            channels.Chat=listen(game:GetService("TextChatService").MessageReceived,function(msg)
                 if msg.TextSource==nil then receive("Chat",msg.Text) end
             end)
         end)
@@ -325,7 +350,7 @@ do
             local egg=folder and folder.Parent
             if folder and folder.Name=="Remotes" and egg and egg.Name=="EggGame" and egg.Parent==storage then
                 local source=obj.Name
-                listen(obj.OnClientEvent,function(...) receive(source,...) end)
+                channels[source]=listen(obj.OnClientEvent,function(...) receive(source,...) end)
             end
         end
         listen(storage.DescendantAdded,watch)
@@ -2040,6 +2065,16 @@ errorText.BackgroundColor3=rgb(57,23,34)
 errorText.TextWrapped=true
 errorText.Visible=false
 round(errorText)
+local testButton=label("TEST",0,1.09,.48,.68,rgb(255,255,255),true)
+testButton.BackgroundColor3=rgb(34,89,163)
+testButton.Visible=player.Name:lower()~=Config.MainUsername:lower()
+round(testButton)
+local result=label("Diagnostics",0,1.84,1,1.82,mint,true)
+result.BackgroundColor3=rgb(11,25,44)
+result.TextWrapped=true
+result.Visible=false
+round(result)
+make("UITextSizeConstraint",result,{MaxTextSize=15})
 local function layout()
     local s=gui.AbsoluteSize
     local compact=s.X<=400 or s.Y<=260
@@ -2197,10 +2232,61 @@ local function failed(message,err)
     reset.Text="RETRY"
     paintPanel(rgb(94,15,31),rgb(255,113,113))
     errorText.Text=message
+    testButton.Visible=false
     errorText.Visible=true
     warn("[Kad reset] "..tostring(err))
 end
+local testId=0
+local function dismissTest()
+    testId=testId+1
+    result.Visible=false
+    testButton.Text="TEST"
+end
+result.Activated:Connect(dismissTest)
+testButton.Activated:Connect(function()
+    if result.Visible then dismissTest() return end
+    if busy or errorText.Visible or not testButton.Visible then return end
+    testId=testId+1
+    local id=testId
+    local session=env.EggHubWorldFruitAlerts
+    local function active() return id==testId and gui.Parent and result.Visible end
+    testButton.Text="CLOSE"
+    result.Visible=true
+    local ok,healthy,detail=pcall(function() return session.check() end)
+    if not ok then healthy,detail=false,"Listener unavailable" end
+    local network="Checking Orbit..."
+    local connected=false
+    local function draw()
+        if not active() then return end
+        result.TextColor3=healthy and connected and mint or rgb(255,195,110)
+        result.Text=table.concat({detail,network,session and session.lastSpawn or "No spawn seen",
+            session and session.lastDelivery or "No POST yet"},"\n")
+    end
+    draw()
+    task.spawn(function()
+        while active() do task.wait(1) draw() end
+    end)
+    task.delay(12,function()
+        if active() and network=="Checking Orbit..." then network="Orbit timeout" draw() end
+    end)
+    task.spawn(function()
+        local send=request or http_request or (syn and syn.request)
+        local success,status=pcall(function()
+            if type(send)~="function" then return "HTTP unavailable" end
+            local res=send({Url="https://mutation-tracker.onrender.com/mutations",Method="GET"})
+            if type(res)~="table" then return "No HTTP response" end
+            if tonumber(res.StatusCode)~=200 then return "Orbit HTTP "..tostring(res.StatusCode) end
+            local data=game:GetService("HttpService"):JSONDecode(res.Body)
+            if type(data.mutations)~="table" or type(data.now)~="number" then return "Invalid Orbit data" end
+            if math.abs(os.time()-data.now)>10 then return "Check clock / stale data" end
+            connected=true
+            return "Orbit OK | "..#data.mutations.." reports"
+        end)
+        if active() then network=success and status or "Orbit request failed" draw() end
+    end)
+end)
 local function reload(initial)
+    dismissTest()
     if busy then return end
     busy=true
     serial=serial+1
