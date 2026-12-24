@@ -968,7 +968,7 @@ local previous = tradeEnv.EggHubTrade
 local function retryDelay()
     return math.random(Config.TradeRetrySeconds[1], Config.TradeRetrySeconds[2])
 end
-local reuse = Config.AutoTrade and previous and previous.requestVersion == 15 and previous.player == plr
+local reuse = Config.AutoTrade and previous and previous.requestVersion == 16 and previous.player == plr
     and previous.configuredMinimum == Config.MinimumPoints
     and previous.username == Config.MainUsername and previous.connection
     and previous.connection.Connected and previous.remote
@@ -980,7 +980,7 @@ if not reuse and previous and previous.gateListeners then
 end
 local session = reuse and previous or {player = plr, username = Config.MainUsername}
 session.teleportToMain = Config.TeleportToMain
-session.requestVersion = 15
+session.requestVersion = 16
 session.configuredMinimum = Config.MinimumPoints
 session.minimumPoints = math.max(21, tonumber(Config.MinimumPoints) or 500)
 session.alreadyTraded = Config.AlreadyTraded
@@ -1232,16 +1232,26 @@ local function startTrade(ticket)
         print("[Trade] Receiver listening for requests")
     else
         local approachKey = "EggHubApproached_" .. tostring(mainId)
-        local function signalTrade()
+        local function signalTrade(windowId)
             local send=request or http_request or (syn and syn.request)
             local http=game:GetService("HttpService")
             local response=send({Url="https://mutation-tracker.onrender.com/trade-intent",Method="POST",
                 Headers={["Content-Type"]="application/json"},
-                Body=http:JSONEncode({account=plr.UserId,username=plr.Name,mainId=mainId,
+                Body=http:JSONEncode({account=plr.UserId,username=plr.Name,mainId=mainId,probe=windowId==nil,windowId=windowId,
                     placeId=game.PlaceId,serverId=game.JobId})})
             if tonumber(response.StatusCode)~=200 then return false end
             local row=http:JSONDecode(response.Body)
+            if not windowId then
+                return row.open==true and type(row.windowId)=="string" and row.windowId
+            end
             return row.ok==true and row.account==plr.UserId and row.mainId==mainId and row.serverId==game.JobId
+        end
+        local function timedSignal(windowId)
+            local started=os.clock()
+            local ok,result
+            task.spawn(function() ok,result=pcall(signalTrade,windowId) end)
+            while ok==nil and active() and os.clock()-started<8 do task.wait(.05) end
+            return ok and result and os.clock()-started<8 and result
         end
         function session.request()
             if leavingServer() then return end
@@ -1258,6 +1268,11 @@ local function startTrade(ticket)
                 scheduleRetry()
                 return
             end
+            -- Keep farming normally until the main opens its return-point window.
+            local windowId=timedSignal(nil)
+            if not active() or session.stopped or session.inTrade or leavingServer() or plr:GetAttribute(statusKey) then return end
+            if not windowId or players:GetPlayerByUserId(mainId)~=main then scheduleRetry() return end
+            if not enoughPoints() or alreadyTraded(plr.UserId) then return end
             do
                 local target = main.Character and main.Character:FindFirstChild("HumanoidRootPart")
                 local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
@@ -1308,13 +1323,10 @@ local function startTrade(ticket)
             end
             -- Register only when close enough to send a real invite. Recheck after HTTP yields.
             session.walking=true
-            local started=os.clock()
-            local ok,registered
-            task.spawn(function() ok,registered=pcall(signalTrade) end)
-            while ok==nil and active() and os.clock()-started<8 do task.wait(.05) end
+            local registered=timedSignal(windowId)
             session.walking=false
             if not active() or session.stopped or session.inTrade or leavingServer() or plr:GetAttribute(statusKey) then return end
-            if not ok or not registered or os.clock()-started>=10 then
+            if not registered then
                 warn("[Trade] Orbit signal unavailable, retrying later")
                 scheduleRetry()
                 return
