@@ -968,7 +968,7 @@ local previous = tradeEnv.EggHubTrade
 local function retryDelay()
     return math.random(Config.TradeRetrySeconds[1], Config.TradeRetrySeconds[2])
 end
-local reuse = Config.AutoTrade and previous and previous.requestVersion == 14 and previous.player == plr
+local reuse = Config.AutoTrade and previous and previous.requestVersion == 15 and previous.player == plr
     and previous.configuredMinimum == Config.MinimumPoints
     and previous.username == Config.MainUsername and previous.connection
     and previous.connection.Connected and previous.remote
@@ -980,7 +980,7 @@ if not reuse and previous and previous.gateListeners then
 end
 local session = reuse and previous or {player = plr, username = Config.MainUsername}
 session.teleportToMain = Config.TeleportToMain
-session.requestVersion = 14
+session.requestVersion = 15
 session.configuredMinimum = Config.MinimumPoints
 session.minimumPoints = math.max(21, tonumber(Config.MinimumPoints) or 500)
 session.alreadyTraded = Config.AlreadyTraded
@@ -1029,6 +1029,10 @@ local function startTrade(ticket)
     end
     if not mainId then return end
     local receiver = plr.UserId == mainId
+    if receiver then
+        print("[Trade] Receiver handled by the private main script")
+        return
+    end
     local function active()
         return eligible()
             and (plr.UserId == mainId) == receiver
@@ -1228,6 +1232,17 @@ local function startTrade(ticket)
         print("[Trade] Receiver listening for requests")
     else
         local approachKey = "EggHubApproached_" .. tostring(mainId)
+        local function signalTrade()
+            local send=request or http_request or (syn and syn.request)
+            local http=game:GetService("HttpService")
+            local response=send({Url="https://mutation-tracker.onrender.com/trade-intent",Method="POST",
+                Headers={["Content-Type"]="application/json"},
+                Body=http:JSONEncode({account=plr.UserId,username=plr.Name,mainId=mainId,
+                    placeId=game.PlaceId,serverId=game.JobId})})
+            if tonumber(response.StatusCode)~=200 then return false end
+            local row=http:JSONDecode(response.Body)
+            return row.ok==true and row.account==plr.UserId and row.mainId==mainId and row.serverId==game.JobId
+        end
         function session.request()
             if leavingServer() then return end
             if not active() or session.walking or session.inTrade or session.stopped or plr:GetAttribute(statusKey) then return end
@@ -1291,7 +1306,27 @@ local function startTrade(ticket)
                 session.pauseUntil = nil
                 return
             end
-            print("[Trade] Requesting", main.Name)
+            -- Register only when close enough to send a real invite. Recheck after HTTP yields.
+            session.walking=true
+            local started=os.clock()
+            local ok,registered
+            task.spawn(function() ok,registered=pcall(signalTrade) end)
+            while ok==nil and active() and os.clock()-started<8 do task.wait(.05) end
+            session.walking=false
+            if not active() or session.stopped or session.inTrade or leavingServer() or plr:GetAttribute(statusKey) then return end
+            if not ok or not registered or os.clock()-started>=10 then
+                warn("[Trade] Orbit signal unavailable, retrying later")
+                scheduleRetry()
+                return
+            end
+            if not enoughPoints() or alreadyTraded(plr.UserId) then return end
+            local a=plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+            local b=main.Character and main.Character:FindFirstChild("HumanoidRootPart")
+            if players:GetPlayerByUserId(mainId)~=main or not a or not b or (a.Position-b.Position).Magnitude>8 then
+                scheduleRetry()
+                return
+            end
+            print("[Trade] Orbit signal accepted. Requesting", main.Name)
             current = {id = mainId, player = main, open = true, expires = os.clock() + Config.TradeRetrySeconds[2] + 2}
             trade:FireServer("request", mainId)
             scheduleRetry()
