@@ -15,7 +15,7 @@ local Config = {
     OrbitMonitor = true, -- On arrival, then once per forest cycle.
     MoveDuplicateAlts = true, -- Keeper stays. Never moves the main.
     DisconnectAfterMutation = true, -- Only when full, after Discord and Finder confirm.
-    DisconnectAfterHarvest = true, -- Points dropped with the main present.
+    DisconnectAfterHarvest = false, -- Resume normal activity after trading.
     DisconnectDelay = 2,
     ShowPoints = true,
     HideAntiAFKBanner = true,
@@ -30,7 +30,7 @@ local Config = {
     WalkSpeed = 22, -- Automatic walking only. Set to 0 for the game's normal speed.
     AutoTrade = true, -- Main accepts anyone. Other accounts offer all points and chocolate.
     TradeStartSeconds = {10, 20}, -- Sender delay once the tutorial is clear.
-    MinimumPoints = 21, -- Trial threshold.
+    MinimumPoints = 500, -- Inclusive sender threshold.
     MainUsername = "GurbPj",
     -- Optional past trades from before this version, keyed by sender ID.
     -- Example entry inside the braces: [123456789] = true,
@@ -521,6 +521,9 @@ do
     local old = env.EggHubHarvest
     if old then old:Disconnect() end
     env.EggHubHarvest = nil
+    if not Config.DisconnectAfterHarvest and plr:GetAttribute("EggHubPendingDisconnect") ~= nil then
+        plr:SetAttribute("EggHubPendingDisconnect", nil)
+    end
     local main = Config.MainUsername
     if Config.DisconnectAfterHarvest and type(main) == "string" and main ~= ""
         and plr.Name:lower() ~= main:lower() then
@@ -979,7 +982,7 @@ local session = reuse and previous or {player = plr, username = Config.MainUsern
 session.teleportToMain = Config.TeleportToMain
 session.requestVersion = 14
 session.configuredMinimum = Config.MinimumPoints
-session.minimumPoints = math.max(21, tonumber(Config.MinimumPoints) or 21)
+session.minimumPoints = math.max(21, tonumber(Config.MinimumPoints) or 500)
 session.alreadyTraded = Config.AlreadyTraded
 tradeEnv.EggHubTrade = session
 
