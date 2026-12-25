@@ -13,7 +13,7 @@ local Config = {
     OrbitMonitor = true, -- On arrival, then once per forest cycle.
     MoveDuplicateAlts = true, -- Keeper stays. Never moves the main.
     DisconnectAfterMutation = true, -- Only when full, after Discord and Finder confirm.
-    ServerHopAfterTrade = true, -- Main trade completion or matching point deduction after confirm.
+    ServerHopAfterTrade = true, -- Trade completion or an eligible balance dropping to zero with the main present.
     DisconnectAfterHarvest = false, -- Legacy option, ignored when hopping is on.
     DisconnectDelay = 2,
     ShowPoints = true,
@@ -548,7 +548,7 @@ local function hopAfterTrade()
         or plr.Name:lower()==Config.MainUsername:lower() then return end
     postTradeHop=true
     plr:SetAttribute("KadCompletedTradeHop",origin)
-    hopStatus("Completed | hopping in 2s")
+    hopStatus("Hopping in 2s")
     task.delay(2,function()
         local service=game:GetService("TeleportService")
         local http=game:GetService("HttpService")
@@ -619,6 +619,32 @@ local function hopAfterTrade()
     end)
 end
 if plr:GetAttribute("KadCompletedTradeHop")==game.JobId then hopAfterTrade() end
+
+-- Independent of request, offer, confirmation, and tutorial listener state.
+-- A balance drop can trigger travel but cannot prove a trade for the history file.
+if Config.ServerHopAfterTrade and not postTradeHop and plr.Name:lower()~=Config.MainUsername:lower() then
+    local origin=game.JobId
+    local minimum=math.max(21,tonumber(Config.MinimumPoints) or 500)
+    local previous=tonumber(plr:GetAttribute("TimePoints"))
+    local function observeBalance()
+        if __run.closed or postTradeHop or disconnecting or not plr.Parent or game.JobId~=origin then return end
+        local balance=tonumber(plr:GetAttribute("TimePoints"))
+        if not balance or balance<0 then return end
+        local before=previous
+        previous=balance
+        if not before or before<minimum or balance~=0 then return end
+        local change="Balance "..before.." -> 0"
+        if not mainPresent() then
+            plr:SetAttribute("KadTradeResult",change.." | main absent, no hop")
+            return
+        end
+        plr:SetAttribute("KadTradeResult",change.." | main present")
+        print("[Trade]",change,"with @"..Config.MainUsername.." present")
+        hopAfterTrade()
+    end
+    __run.connect(plr:GetAttributeChangedSignal("TimePoints"),observeBalance)
+    observeBalance()
+end
 
 local function leavingAfterHarvest()
     return Config.DisconnectAfterHarvest and plr.Name:lower() ~= Config.MainUsername:lower()
@@ -1077,7 +1103,7 @@ local previous = tradeEnv.EggHubTrade
 local function retryDelay()
     return math.random(Config.TradeRetrySeconds[1], Config.TradeRetrySeconds[2])
 end
-local reuse = Config.AutoTrade and previous and previous.requestVersion == 20 and previous.player == plr
+local reuse = Config.AutoTrade and previous and previous.requestVersion == 21 and previous.player == plr
     and previous.configuredMinimum == Config.MinimumPoints
     and previous.username == Config.MainUsername and previous.connection
     and previous.connection.Connected and previous.remote
@@ -1089,7 +1115,7 @@ if not reuse and previous and previous.gateListeners then
 end
 local session = reuse and previous or {player = plr, username = Config.MainUsername}
 session.teleportToMain = Config.TeleportToMain
-session.requestVersion = 20
+session.requestVersion = 21
 session.configuredMinimum = Config.MinimumPoints
 session.minimumPoints = math.max(21, tonumber(Config.MinimumPoints) or 500)
 session.alreadyTraded = Config.AlreadyTraded
@@ -2365,7 +2391,7 @@ local gui = make("ScreenGui", pg, {
     Name="KadResetPanel", ResetOnSpawn=false, DisplayOrder=2147483647,
     ScreenInsets=Enum.ScreenInsets.CoreUISafeInsets
 })
-gui:SetAttribute("KadVersion",20)
+gui:SetAttribute("KadVersion",21)
 gui:SetAttribute("KadStage","Preparing panel")
 local panel = make("Frame", gui, {
     Position=UDim2.fromOffset(2,2), BackgroundColor3=rgb(12,20,34), BorderSizePixel=0
