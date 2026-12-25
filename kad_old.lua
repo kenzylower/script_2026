@@ -13,7 +13,8 @@ local Config = {
     OrbitMonitor = true, -- On arrival, then once per forest cycle.
     MoveDuplicateAlts = true, -- Keeper stays. Never moves the main.
     DisconnectAfterMutation = true, -- Only when full, after Discord and Finder confirm.
-    DisconnectAfterHarvest = false, -- Resume normal activity after trading.
+    ServerHopAfterTrade = true, -- Only after the game confirms a trade with the main.
+    DisconnectAfterHarvest = false, -- Legacy option, ignored when hopping is on.
     DisconnectDelay = 2,
     ShowPoints = true,
     HideAntiAFKBanner = true,
@@ -65,6 +66,7 @@ if not plr then
 end
 
 local disconnecting = false
+local postTradeHop = false
 local function mainPresent()
     for _,p in ipairs(game:GetService("Players"):GetPlayers()) do
         if p.Name:lower()==Config.MainUsername:lower() then return true end
@@ -347,7 +349,7 @@ do
         if not Config.DisconnectAfterMutation or not eligibleForMain(report)
             or monitoredSlot==slot or plr.Name:lower()==Config.MainUsername:lower() then return end
         local function watching()
-            return live() and not disconnecting and session.job~="" and game.JobId==session.job
+            return live() and not disconnecting and not postTradeHop and session.job~="" and game.JobId==session.job
                 and math.floor(os.time()/300)==slot and joinedSlot~=slot and not mainPresent()
                 and plr:GetAttribute("EggHubPendingDisconnect")~=session.job
         end
@@ -453,7 +455,7 @@ do
                 and env.EggHubWorldFruitAlerts==session
         end
         local function canMove()
-            if not active() or not Config.MoveDuplicateAlts or mainPresent()
+            if postTradeHop or not active() or not Config.MoveDuplicateAlts or mainPresent()
                 or protectedSlot==math.floor(os.time()/300)
                 or plr:GetAttribute("KadFruitCycle")==session.job.."|"..math.floor(os.time()/300)
                 or plr:GetAttribute("EggHubPendingDisconnect")==session.job
@@ -522,6 +524,72 @@ do
 end
 -- End world fruit alerts.
 
+if Config.ServerHopAfterTrade then Config.DisconnectAfterHarvest=false end
+local function hopAfterTrade()
+    local origin=game.JobId
+    if not Config.ServerHopAfterTrade or postTradeHop or disconnecting or __run.closed or origin==""
+        or plr.Name:lower()==Config.MainUsername:lower() then return end
+    postTradeHop=true
+    plr:SetAttribute("KadCompletedTradeHop",origin)
+    print("[Trade] Completed | hopping in 2s")
+    task.delay(2,function()
+        local service=game:GetService("TeleportService")
+        local http=game:GetService("HttpService")
+        local requestFn=request or http_request or (syn and syn.request)
+        local function active()
+            return not __run.closed and not disconnecting and plr.Parent and game.JobId==origin
+        end
+        local function findServers()
+            local url="https://games.roblox.com/v1/games/"..game.PlaceId.."/servers/Public?sortOrder=Asc&excludeFullGames=true&limit=100"
+            local body
+            if type(requestFn)=="function" then
+                local response=requestFn({Method="GET",Url=url})
+                if tonumber(response.StatusCode)~=200 then return end
+                body=response.Body
+            else
+                body=game:HttpGet(url)
+            end
+            local list=http:JSONDecode(body).data
+            if type(list)~="table" then return end
+            local ids={}
+            for _,row in ipairs(list) do
+                if type(row.id)=="string" and #row.id==36 and row.id:match("^[%x%-]+$")
+                    and row.id~=origin and tonumber(row.playing) and tonumber(row.maxPlayers)
+                    and tonumber(row.playing)<tonumber(row.maxPlayers) then
+                    table.insert(ids,row.id)
+                end
+            end
+            return ids
+        end
+        local pool,attempt={},0
+        while active() do
+            attempt=attempt+1
+            if #pool==0 then
+                local ok,ids=pcall(findServers)
+                if ok and ids then pool=ids end
+            end
+            if not active() then return end
+            if #pool>0 then
+                local target=table.remove(pool,math.random(#pool))
+                local failed=false
+                local link=__run.connect(service.TeleportInitFailed,function(who,_,_,place)
+                    if who==plr and place==game.PlaceId then failed=true end
+                end)
+                print("[Trade] Joining another server | attempt",attempt)
+                local ok=pcall(function() service:TeleportToPlaceInstance(game.PlaceId,target,plr) end)
+                local deadline=os.clock()+25
+                while ok and active() and not failed and os.clock()<deadline do task.wait(.5) end
+                link:Disconnect()
+            end
+            if not active() then return end
+            local delay=math.min(60,10*attempt)
+            warn("[Trade] Still in original server | retry in",delay,"seconds")
+            task.wait(delay)
+        end
+    end)
+end
+if plr:GetAttribute("KadCompletedTradeHop")==game.JobId then hopAfterTrade() end
+
 local function leavingAfterHarvest()
     return Config.DisconnectAfterHarvest and plr.Name:lower() ~= Config.MainUsername:lower()
         and plr:GetAttribute("EggHubPendingDisconnect") == game.JobId
@@ -568,7 +636,7 @@ do
 end
 
 local function leavingServer()
-    return disconnecting or leavingAfterHarvest()
+    return disconnecting or postTradeHop or leavingAfterHarvest()
 end
 
 local playerGui = plr:WaitForChild("PlayerGui")
@@ -979,7 +1047,7 @@ local previous = tradeEnv.EggHubTrade
 local function retryDelay()
     return math.random(Config.TradeRetrySeconds[1], Config.TradeRetrySeconds[2])
 end
-local reuse = Config.AutoTrade and previous and previous.requestVersion == 16 and previous.player == plr
+local reuse = Config.AutoTrade and previous and previous.requestVersion == 17 and previous.player == plr
     and previous.configuredMinimum == Config.MinimumPoints
     and previous.username == Config.MainUsername and previous.connection
     and previous.connection.Connected and previous.remote
@@ -991,7 +1059,7 @@ if not reuse and previous and previous.gateListeners then
 end
 local session = reuse and previous or {player = plr, username = Config.MainUsername}
 session.teleportToMain = Config.TeleportToMain
-session.requestVersion = 16
+session.requestVersion = 17
 session.configuredMinimum = Config.MinimumPoints
 session.minimumPoints = math.max(21, tonumber(Config.MinimumPoints) or 500)
 session.alreadyTraded = Config.AlreadyTraded
@@ -1146,6 +1214,10 @@ local function startTrade(ticket)
             if action == "complete" and finished.preparing then
                 if not receiver then plr:SetAttribute(statusKey, "complete") end
                 recordTrade(receiver and finished.id or plr.UserId)
+                if not receiver and finished.id==mainId and finished.confirming and finished.player
+                    and finished.player.Name:lower()==Config.MainUsername:lower() then
+                    hopAfterTrade()
+                end
             end
             if not receiver then
                 if plr:GetAttribute(statusKey) then
