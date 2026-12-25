@@ -2,11 +2,9 @@ local Config = {
     -- Private Discord destination. Do not publish this file.
     WorldAlerts = {
         Enabled = true,
-        AllMutations = false, -- Discord filter
         ReportToFinder = true, -- Alts publish username and server ID to the public tracker.
-        FinderAllMutations = false, -- Set false to use the Discord mutation list.
         PingEveryoneOnGlitched = true, -- Only Glitched, not Glitch or other mutations.
-        Mutations = {Glitched=true, Glitch=true, Nebula=true, Divine=true, Astral=true, Giant=true},
+        ExcludedMutations = {["toxic"]=true, ["electric"]=true, ["shiny"]=true, ["volcanic"]=true, ["gold"]=true, ["wet"]=true, ["bloom"]=true, ["dark matter"]=true, ["rainbow"]=true, ["frozen"]=true, ["diamond"]=true, ["void"]=true},
         GiantMinPercent = 900, GiantLowMax = 980, GiantHighMin = 990, GiantMaxPercent = 1000,
         SharedDedup = true, -- One claim per fruit, zone and five-minute reset across a shared workspace.
         ReporterUsername = "", -- Optional: only this Roblox username sends alerts across separate devices.
@@ -31,7 +29,7 @@ local Config = {
     AutoTrade = true, -- Main accepts anyone. Other accounts offer all points and chocolate.
     TradeStartSeconds = {10, 20}, -- Sender delay once the tutorial is clear.
     MinimumPoints = 500, -- Inclusive sender threshold.
-    MainUsername = "GurbPj",
+    MainUsername = "Gurbtwerz",
     -- Optional past trades from before this version, keyed by sender ID.
     -- Example entry inside the braces: [123456789] = true,
     AlreadyTraded = {},
@@ -75,7 +73,7 @@ local function mainPresent()
 end
 local function disconnectAlt(origin,reason)
     if disconnecting or __run.closed or not plr.Parent or game.JobId~=origin
-        or plr.Name:lower()==Config.MainUsername:lower() or plr.Name:lower()=="gurbpj" then return false end
+        or plr.Name:lower()==Config.MainUsername:lower() then return false end
     disconnecting=true
     print("[Alt] Disconnecting | "..reason)
     local ok,err=pcall(function() plr:Kick(reason) end)
@@ -104,9 +102,33 @@ do
         table.insert(session.connections,c)
         return c
     end
-    local known = {"Dark Matter","Candy Cane","Glitched","Glitch","Divine","Nebula","Astral",
-        "Void","Frozen","Volcanic","Rainbow","Diamond","Toxic","Gold","Chocolate","Electric",
-        "Bloom","Wet","Shiny"}
+    -- Match the longest fruit suffix first so new mutation names can contain spaces.
+    local fruits={"Apple","Banana","Strawberry","Grapes","Blackberry","Pear","Mango","Pepper",
+        "Pineapple","Watermelon","Dragonfruit","Golden Apple","Golden Pepper","Starfruit","Durian",
+        "Crystal Pomegranate","Spirit Plum","Storm Cherry","Coral Kiwi","Ember Fig","Frost Peach",
+        "Star Coconut","Brass Acorn","Neon Avocado","Iron Pinecone","Plasma Lemon","Zero-G Melon"}
+    table.sort(fruits,function(a,b) return #a>#b end)
+    local function splitSpawn(label)
+        local text=label:lower()
+        for _,name in ipairs(fruits) do
+            local suffix=name:lower()
+            if text==suffix then return end
+            if text:sub(-#suffix-1)==" "..suffix then
+                return label:sub(1,#label-#suffix-1),label:sub(-#suffix)
+            end
+        end
+        -- A single mutation word followed by an unfamiliar fruit name.
+        for _,name in ipairs({"dark matter","candy cane"}) do
+            if text:sub(1,#name+1)==name.." " then return label:sub(1,#name),label:sub(#name+2) end
+        end
+        return label:match("^(%S+) (.+)$")
+    end
+    local function permitted(name)
+        local k=name and name:lower()
+        return k and #name<=40 and k~="normal" and k~="unknown" and k~="giant"
+            and not k:match("^giant ") and not cfg.ExcludedMutations[k]
+            and k:match("^[%a%d][%w '%-]*$")~=nil
+    end
     local function allowedGiant(size)
         return size~=nil and ((size>=cfg.GiantMinPercent and size<=cfg.GiantLowMax)
             or (size>=cfg.GiantHighMin and size<=cfg.GiantMaxPercent))
@@ -122,37 +144,26 @@ do
         -- Parse the size separately so a plain Giant name never bypasses the minimum.
         local size,offset=subject:match("^giant %+(%d+)%% ()")
         if not size then size,offset=subject:match("^%+?(%d+)%% ()") end
-        local mutation,fruit,allowed
+        local mutation,fruit
         if size then
             local percent=tonumber(size)
             if not allowedGiant(percent) or offset>#subject then return end
             mutation="Giant +"..percent.."%"
             fruit=text:sub(start+offset-1,start+#subject-1)
-            allowed=cfg.Mutations.Giant
-        elseif subject:match("^giant ") then
-            return
         else
-            for _,name in ipairs(known) do
-                if subject:sub(1,#name+1)==name:lower().." " then
-                    mutation=name
-                    fruit=text:sub(start+#name+1,start+#subject-1)
-                    allowed=cfg.Mutations[name]
-                    break
-                end
-            end
+            mutation,fruit=splitSpawn(text:sub(start,start+#subject-1))
+            if not fruit or not permitted(mutation) then return end
         end
-        local discord = cfg.AllMutations or allowed
+        local discord = true
         local report
-        if mutation and cfg.ReportToFinder and plr.Name:lower()~=Config.MainUsername:lower()
-            and (cfg.FinderAllMutations or allowed) then
+        if cfg.ReportToFinder and plr.Name:lower()~=Config.MainUsername:lower() then
             report = {
                 mutation=mutation,fruit=fruit,
                 zone=tonumber(zone),zoneName=text:sub(tail):match("^%s*%((.-)%)"),
                 username=plr.Name,placeId=game.PlaceId,serverId=session.job,
             }
         end
-        if not discord and not report then return end
-        local ping=cfg.PingEveryoneOnGlitched and (" "..subject.." "):find(" glitched ",1,true)~=nil
+        local ping=cfg.PingEveryoneOnGlitched and mutation:lower()=="glitched"
         return text,subject.."|"..zone,ping,discord,report
     end
     -- Render deduplicates by server. Discord's shared file claim is intentionally separate.
@@ -166,7 +177,7 @@ do
         if session.job=="" or game.JobId~=session.job then return false,"Server ID missing" end
         for _,name in ipairs({"Glitched","Giant +990%","Divine","Nebula","Giant +980%","Astral","Giant +985%"}) do
             local _,_,_,discord,r=parseSpawn("A "..name.." Apple appeared in Zone 5 (Test)!")
-            if name=="Giant +985%" then
+            if name=="Giant +985%" or cfg.ExcludedMutations[name:lower()] then
                 if r or discord then return false,"Gap filter failed" end
             elseif not r or not discord or r.mutation~=name or r.zone~=5 or r.fruit~="Apple" then
                 return false,"Filter failed: "..name
@@ -320,8 +331,8 @@ do
         if not zone or zone<4 or zone>27 or report.test then return false end
         local name=report.mutation:lower()
         local size=tonumber(name:match("^giant%s*%+?(%d+)%%$"))
-        return name:find("glitch",1,true)~=nil or name=="divine" or name=="nebula"
-            or (name=="astral" and cfg.Mutations.Astral==true) or allowedGiant(size)
+        if size then return allowedGiant(size) end
+        return permitted(name)
     end
     local players=game:GetService("Players")
     local monitoredSlot,joinedSlot
