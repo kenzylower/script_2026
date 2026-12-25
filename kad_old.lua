@@ -13,7 +13,7 @@ local Config = {
     OrbitMonitor = true, -- On arrival, then once per forest cycle.
     MoveDuplicateAlts = true, -- Keeper stays. Never moves the main.
     DisconnectAfterMutation = true, -- Only when full, after Discord and Finder confirm.
-    ServerHopAfterTrade = true, -- Only after the game confirms a trade with the main.
+    ServerHopAfterTrade = true, -- Main trade completion or matching point deduction after confirm.
     DisconnectAfterHarvest = false, -- Legacy option, ignored when hopping is on.
     DisconnectDelay = 2,
     ShowPoints = true,
@@ -525,13 +525,18 @@ end
 -- End world fruit alerts.
 
 if Config.ServerHopAfterTrade then Config.DisconnectAfterHarvest=false end
+local function hopStatus(msg)
+    plr:SetAttribute("KadHopStatus",msg)
+    print("[Trade]",msg)
+end
+plr:SetAttribute("KadHopStatus",Config.ServerHopAfterTrade and "Waiting for main trade" or "Hop disabled")
 local function hopAfterTrade()
     local origin=game.JobId
     if not Config.ServerHopAfterTrade or postTradeHop or disconnecting or __run.closed or origin==""
         or plr.Name:lower()==Config.MainUsername:lower() then return end
     postTradeHop=true
     plr:SetAttribute("KadCompletedTradeHop",origin)
-    print("[Trade] Completed | hopping in 2s")
+    hopStatus("Completed | hopping in 2s")
     task.delay(2,function()
         local service=game:GetService("TeleportService")
         local http=game:GetService("HttpService")
@@ -544,13 +549,13 @@ local function hopAfterTrade()
             local body
             if type(requestFn)=="function" then
                 local response=requestFn({Method="GET",Url=url})
-                if tonumber(response.StatusCode)~=200 then return end
+                if tonumber(response.StatusCode)~=200 then return nil,"Server list HTTP "..tostring(response.StatusCode) end
                 body=response.Body
             else
                 body=game:HttpGet(url)
             end
             local list=http:JSONDecode(body).data
-            if type(list)~="table" then return end
+            if type(list)~="table" then return nil,"Server list missing data" end
             local ids={}
             for _,row in ipairs(list) do
                 if type(row.id)=="string" and #row.id==36 and row.id:match("^[%x%-]+$")
@@ -564,26 +569,39 @@ local function hopAfterTrade()
         local pool,attempt={},0
         while active() do
             attempt=attempt+1
+            local reason="No other available server"
             if #pool==0 then
-                local ok,ids=pcall(findServers)
-                if ok and ids then pool=ids end
+                hopStatus("Checking servers | attempt "..attempt)
+                local done,ok,ids,why=false
+                task.spawn(function()
+                    ok,ids,why=pcall(findServers)
+                    done=true
+                end)
+                local untilTime=os.clock()+15
+                while active() and not done and os.clock()<untilTime do task.wait(.25) end
+                if not done then reason="Server list timed out"
+                elseif not ok then reason="Server list request failed"
+                elseif not ids then reason=why or "Server list unavailable"
+                else pool=ids end
             end
             if not active() then return end
             if #pool>0 then
                 local target=table.remove(pool,math.random(#pool))
                 local failed=false
-                local link=__run.connect(service.TeleportInitFailed,function(who,_,_,place)
-                    if who==plr and place==game.PlaceId then failed=true end
+                local link=__run.connect(service.TeleportInitFailed,function(who,result,_,place)
+                    if who==plr and place==game.PlaceId then failed=true reason="Teleport failed "..tostring(result) end
                 end)
-                print("[Trade] Joining another server | attempt",attempt)
+                hopStatus("Joining another server | attempt "..attempt)
+                reason="Teleport timed out"
                 local ok=pcall(function() service:TeleportToPlaceInstance(game.PlaceId,target,plr) end)
                 local deadline=os.clock()+25
                 while ok and active() and not failed and os.clock()<deadline do task.wait(.5) end
                 link:Disconnect()
+                if not ok then reason="Teleport request failed" end
             end
             if not active() then return end
             local delay=math.min(60,10*attempt)
-            warn("[Trade] Still in original server | retry in",delay,"seconds")
+            hopStatus(reason.." | retry in "..delay.."s")
             task.wait(delay)
         end
     end)
@@ -1047,7 +1065,7 @@ local previous = tradeEnv.EggHubTrade
 local function retryDelay()
     return math.random(Config.TradeRetrySeconds[1], Config.TradeRetrySeconds[2])
 end
-local reuse = Config.AutoTrade and previous and previous.requestVersion == 18 and previous.player == plr
+local reuse = Config.AutoTrade and previous and previous.requestVersion == 19 and previous.player == plr
     and previous.configuredMinimum == Config.MinimumPoints
     and previous.username == Config.MainUsername and previous.connection
     and previous.connection.Connected and previous.remote
@@ -1059,7 +1077,7 @@ if not reuse and previous and previous.gateListeners then
 end
 local session = reuse and previous or {player = plr, username = Config.MainUsername}
 session.teleportToMain = Config.TeleportToMain
-session.requestVersion = 18
+session.requestVersion = 19
 session.configuredMinimum = Config.MinimumPoints
 session.minimumPoints = math.max(21, tonumber(Config.MinimumPoints) or 500)
 session.alreadyTraded = Config.AlreadyTraded
@@ -1144,6 +1162,10 @@ local function startTrade(ticket)
         end)
         if not ok then warn("[Trade] Saved for this session only", err) end
     end
+    if not receiver and plr:GetAttribute(statusKey)=="complete" then
+        hopAfterTrade()
+        return
+    end
     if not receiver and (plr:GetAttribute(statusKey) or alreadyTraded(plr.UserId)) then
         print("[Trade] Already confirmed or completed, skipping request")
         return
@@ -1199,26 +1221,61 @@ local function startTrade(ticket)
     session.hasPendingTrade = function()
         return current and valid(current) and (current.preparing or os.clock() < current.expires)
     end
+    -- A successful sale may replicate the balance before or after "closed".
+    -- Only a confirmed full-points offer to this main arms the backup.
+    local pending
+    local function settle(deal,source)
+        if deal.settled or not deal.preparing or deal.id~=mainId or not deal.player
+            or deal.player.Name:lower()~=Config.MainUsername:lower() or receiver then return end
+        deal.settled=true
+        pending=nil
+        current=nil
+        session.inTrade=false
+        session.pauseUntil=nil
+        plr:SetAttribute(statusKey,"complete")
+        plr:SetAttribute("KadTradeResult",source)
+        print("[Trade] Settled",source)
+        hopAfterTrade()
+        recordTrade(plr.UserId)
+        stopWaitingForPoints()
+        if session.connection then session.connection:Disconnect() end
+    end
+    local function checkBalance()
+        local deal=pending
+        if not deal or deal.settled or __run.closed or tradeEnv.EggHubTrade~=session
+            or os.clock()>deal.untilTime or game.JobId~=deal.origin then return end
+        local now=tonumber(plr:GetAttribute("TimePoints"))
+        if now and now>=0 and deal.before and deal.offered and deal.offered>=session.minimumPoints
+            and deal.before>=deal.offered and deal.before-now>=deal.offered-1 then
+            settle(deal,"Confirmed offer | "..deal.before.." -> "..now)
+        end
+    end
+    if not receiver then
+        __run.connect(plr:GetAttributeChangedSignal("TimePoints"),checkBalance)
+    end
     session.connection = __run.connect(trade.OnClientEvent, function(action, data)
         if not active() then return end
         if receiver and not current then
             print("[Trade] Incoming event", tostring(action), typeof(data), tostring(data))
         end
         if action == "complete" or action == "closed" then
+            if not receiver then
+                local deal=current or pending
+                local partner=type(data)=="table" and (data.partnerId or data.PartnerId or data.partnerUserId or data.PartnerUserId)
+                if partner and tonumber(partner)~=mainId then return end
+                if action=="complete" and deal and deal.preparing then
+                    settle(deal,"Game confirmed trade")
+                    return
+                end
+                checkBalance()
+            end
             if not current then return end
             local finished = current
             current = nil
             session.inTrade = false
             session.pauseUntil = nil
             print("[Trade]", action)
-            if action == "complete" and finished.preparing then
-                if not receiver then plr:SetAttribute(statusKey, "complete") end
-                recordTrade(receiver and finished.id or plr.UserId)
-                if not receiver and finished.id==mainId and finished.confirming and finished.player
-                    and finished.player.Name:lower()==Config.MainUsername:lower() then
-                    hopAfterTrade()
-                end
-            end
+            if receiver and action=="complete" and finished.preparing then recordTrade(finished.id) end
             if not receiver then
                 if action=="closed" and plr:GetAttribute(statusKey)=="confirmSent" then plr:SetAttribute(statusKey,nil) end
                 if plr:GetAttribute(statusKey) then
@@ -1293,6 +1350,7 @@ local function startTrade(ticket)
             if not receiver then
                 points = plr:GetAttribute("TimePoints") or 0
                 chocolate = plr:GetAttribute("Chocolate") or 0
+                deal.offered=tonumber(points)
                 print("[Trade] Offering", points, "points and", chocolate, "chocolate")
                 trade:FireServer("offer", {
                     points = points, chocolate = chocolate, pets = {}, fruits = {}, eggs = {}
@@ -1307,7 +1365,19 @@ local function startTrade(ticket)
             deal.confirming = true
             task.wait(1)
             if valid(deal) then
-                if not receiver then plr:SetAttribute(statusKey, "confirmSent") end
+                if not receiver then
+                    deal.before=tonumber(plr:GetAttribute("TimePoints"))
+                    deal.origin=game.JobId
+                    deal.untilTime=os.clock()+15
+                    pending=deal
+                    plr:SetAttribute(statusKey,"confirmSent")
+                    plr:SetAttribute("KadTradeResult","Confirm sent | watching "..tostring(deal.offered).." points")
+                    task.delay(15,function()
+                        if pending~=deal or deal.settled then return end
+                        pending=nil
+                        plr:SetAttribute("KadTradeResult","No matching deduction or completion")
+                    end)
+                end
                 trade:FireServer("confirm", deal.id)
             end
         end
@@ -1318,6 +1388,7 @@ local function startTrade(ticket)
         local approachKey = "EggHubApproached_" .. tostring(mainId)
         function session.request()
             if leavingServer() then return end
+            if pending and not current then scheduleRetry() return end
             if not active() or session.walking or session.inTrade or session.stopped or plr:GetAttribute(statusKey) then return end
             if alreadyTraded(plr.UserId) then
                 session.connection:Disconnect()

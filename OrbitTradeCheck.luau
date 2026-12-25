@@ -1,4 +1,4 @@
--- Run on one alt with kad_old active. One Orbit availability probe, no trade or movement.
+-- Read-only direct trade and post-trade hop check.
 local players=game:GetService("Players")
 local p=players.LocalPlayer
 local env=type(getgenv)=="function" and getgenv() or _G
@@ -30,29 +30,17 @@ label.Activated:Connect(function()
  gui:Destroy()
 end)
 show("Trade check | @"..p.Name)
-if type(s)~="table" then show("No active alt trade session visible. Check kad_old.lua.") return end
-local main=players:FindFirstChild("Gurbtwerz")
-local points=tonumber(p:GetAttribute("TimePoints"))
-show("Configured @"..tostring(s.username).." | version "..tostring(s.requestVersion))
-show("Points "..tostring(points).." / "..tostring(s.minimumPoints))
-show("Loaded "..tostring(p:GetAttribute("ClientLoaded")).." | tutorial "..tostring(p:GetAttribute("TutorialStep")).." | last "..tostring(s.lastStep))
-show("Tutorial running "..tostring(p:GetAttribute("LocalTutorialRunning")==true).." | listener "..tostring(s.connection~=nil and s.connection.Connected))
-if not main or main==p then show("Run on an alt in the same server as @Gurbtwerz") return end
-local id=main.UserId
-local ok,exists=pcall(isfile,"EggTrade_"..id.."_"..p.UserId..".txt")
-show("Trade file "..(ok and tostring(exists) or "unavailable").." | write "..type(writefile))
-show("Status "..tostring(p:GetAttribute("LocalTradeTo_"..id)).." | done "..tostring(p:GetAttribute("EggTradeDone_"..p.UserId.."_"..id)==true or (s.alreadyTraded and s.alreadyTraded[p.UserId]==true)))
-show("Stopped "..tostring(s.stopped==true).." | in trade "..tostring(s.inTrade==true).." | walking "..tostring(s.walking==true))
-local send=request or http_request or (syn and syn.request)
-if type(send)~="function" then show("HTTP unavailable") return end
-local http=game:GetService("HttpService")
-show("Checking Orbit once...")
-local success,result=pcall(function()
- local response=send({Url="https://mutation-tracker.onrender.com/trade-intent",Method="POST",
- Headers={["Content-Type"]="application/json"},Body=http:JSONEncode({probe=true,account=p.UserId,username=p.Name,mainId=id,placeId=game.PlaceId,serverId=game.JobId})})
- if tonumber(response.StatusCode)==403 then return "Orbit does not list this alt online here" end
- if tonumber(response.StatusCode)~=200 then return "Orbit HTTP "..tostring(response.StatusCode) end
- local data=http:JSONDecode(response.Body)
- return data.open==true and "Orbit window OPEN" or "Orbit window CLOSED | main is not accepting now"
-end)
-if gui.Parent then show(success and result or "Orbit request failed") end
+show("Points "..tostring(p:GetAttribute("TimePoints")).." | main here "..tostring(players:FindFirstChild("Gurbtwerz")~=nil))
+show("Trade | "..tostring(p:GetAttribute("KadTradeResult") or "No result recorded"))
+show("Hop | "..tostring(p:GetAttribute("KadHopStatus") or "No v19 status"))
+show("Pending hop here | "..tostring(p:GetAttribute("KadCompletedTradeHop")==game.JobId))
+if type(s)~="table" then show("Trade session unavailable in this script environment") return end
+show("Configured @"..tostring(s.username).." | version "..tostring(s.requestVersion).." | min "..tostring(s.minimumPoints))
+show("Loaded "..tostring(p:GetAttribute("ClientLoaded")).." | tutorial "..tostring(p:GetAttribute("TutorialStep")))
+show("Listener "..tostring(s.connection~=nil and s.connection.Connected).." | in trade "..tostring(s.inTrade==true).." | walking "..tostring(s.walking==true))
+local main=players:FindFirstChild(s.username or "Gurbtwerz")
+if main and main~=p then
+    local id=main.UserId
+    local ok,exists=pcall(isfile,"EggTrade_"..id.."_"..p.UserId..".txt")
+    show("Trade file "..(ok and tostring(exists) or "unavailable").." | status "..tostring(p:GetAttribute("LocalTradeTo_"..id)))
+end
