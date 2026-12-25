@@ -39,6 +39,16 @@ local Config = {
 }
 
 -- KadReset API v1
+-- Auto-execution may start before the player and PlayerGui replicate.
+local function waitForPlayer()
+    local players=game:GetService("Players")
+    local player=players.LocalPlayer
+    while not player do
+        task.wait(.2)
+        player=players.LocalPlayer
+    end
+    return player
+end
 local function startHub(__run)
 local task = __run.tasks
 -- ==============================================================
@@ -58,12 +68,14 @@ local task = __run.tasks
 -- 11. Buy the upgrade.
 -- 12. Walk to TrainingLog during Train and wait for nil.
 -- Client settings and visual cleanup also run on completed accounts.
-if not game:IsLoaded() then game.Loaded:Wait() end
-local plr = game:GetService("Players").LocalPlayer
-if not plr then
-    warn("LocalPlayer is unavailable; tutorial did not start.")
-    return
+local plr=waitForPlayer()
+local function stage(text)
+    if __run.startupStage and not __run.closed then __run.startupStage(text) end
 end
+stage("Waiting for game load")
+if not game:IsLoaded() then game.Loaded:Wait() end
+if __run.closed then return end
+stage("Starting listeners")
 
 local disconnecting = false
 local postTradeHop = false
@@ -1065,7 +1077,7 @@ local previous = tradeEnv.EggHubTrade
 local function retryDelay()
     return math.random(Config.TradeRetrySeconds[1], Config.TradeRetrySeconds[2])
 end
-local reuse = Config.AutoTrade and previous and previous.requestVersion == 19 and previous.player == plr
+local reuse = Config.AutoTrade and previous and previous.requestVersion == 20 and previous.player == plr
     and previous.configuredMinimum == Config.MinimumPoints
     and previous.username == Config.MainUsername and previous.connection
     and previous.connection.Connected and previous.remote
@@ -1077,11 +1089,12 @@ if not reuse and previous and previous.gateListeners then
 end
 local session = reuse and previous or {player = plr, username = Config.MainUsername}
 session.teleportToMain = Config.TeleportToMain
-session.requestVersion = 19
+session.requestVersion = 20
 session.configuredMinimum = Config.MinimumPoints
 session.minimumPoints = math.max(21, tonumber(Config.MinimumPoints) or 500)
 session.alreadyTraded = Config.AlreadyTraded
 tradeEnv.EggHubTrade = session
+stage("Trade session initialized")
 
 local function tutorialClear()
     return plr:GetAttribute("ClientLoaded") == true
@@ -1513,10 +1526,11 @@ local startupToken = {}
 tradeEnv.EggHubStartup = startupToken
 local startupDeadline = os.clock() + 60
 local function startupReady()
-    if plr:GetAttribute("ClientLoaded") ~= true then return false end
+    if plr:GetAttribute("ClientLoaded") ~= true then stage("Waiting for ClientLoaded") return false end
     local eggGame = game:GetService("ReplicatedStorage"):FindFirstChild("EggGame")
-    if not eggGame or not eggGame:FindFirstChild("Remotes") then return false end
+    if not eggGame or not eggGame:FindFirstChild("Remotes") then stage("Waiting for game remotes") return false end
     local plots = workspace:FindFirstChild("Plots")
+    stage("Waiting for owned plot")
     if not plots then return false end
     for _, plot in ipairs(plots:GetChildren()) do
         if tostring(plot:GetAttribute("OwnerUserId")) == tostring(plr.UserId) then
@@ -1535,6 +1549,7 @@ while not startupReady() do
 end
 if tradeEnv.EggHubStartup ~= startupToken then return end
 
+stage("Applying settings")
 -- Send settings only once for this client, including on a non-tutorial join.
 local settingsRemote = game:GetService("ReplicatedStorage").EggGame.Remotes:WaitForChild("Settings", 10)
 local startupSettings = {
@@ -2320,8 +2335,7 @@ end
 -- New panels pass true after cleanup so this version creates its own run.
 local function mount(handoff)
 local url = "https://raw.githubusercontent.com/kenzylower/script_2026/refs/heads/main/kad_old.lua"
-if not game:IsLoaded() then game.Loaded:Wait() end
-local player = game:GetService("Players").LocalPlayer
+local player=waitForPlayer()
 local pg = player:WaitForChild("PlayerGui")
 local env = type(getgenv) == "function" and getgenv() or _G
 -- A manual execution already has the requested source. Never call the old
@@ -2351,6 +2365,8 @@ local gui = make("ScreenGui", pg, {
     Name="KadResetPanel", ResetOnSpawn=false, DisplayOrder=2147483647,
     ScreenInsets=Enum.ScreenInsets.CoreUISafeInsets
 })
+gui:SetAttribute("KadVersion",20)
+gui:SetAttribute("KadStage","Preparing panel")
 local panel = make("Frame", gui, {
     Position=UDim2.fromOffset(2,2), BackgroundColor3=rgb(12,20,34), BorderSizePixel=0
 })
@@ -2547,6 +2563,7 @@ task.spawn(function()
     end
 end)
 local function failed(message,err)
+    gui:SetAttribute("KadStage",message)
     reset.Text="RETRY"
     paintPanel(rgb(94,15,31),rgb(255,113,113))
     errorText.Text=message
@@ -2681,10 +2698,17 @@ local function reload(initial)
         local run=type(handoff)=="table" and handoff or newRun()
         handoff=nil
         env.KadManagedRun=run
+        run.startupStage=function(text)
+            if gui.Parent and env.KadManagedRun==run and gui:GetAttribute("KadStage")~=text then
+                gui:SetAttribute("KadStage",text)
+                print("[Kad startup]",text)
+            end
+        end
         reset.Text="WAIT"
         refreshFruit()
         run.onReady=function()
             if not gui.Parent or id~=serial or env.KadManagedRun~=run then return end
+            run.startupStage("Ready")
             reset.Text="RESET"
             if fruitActive() then
                 refreshFruit()
