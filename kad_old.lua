@@ -12,7 +12,7 @@ local Config = {
     },
     OrbitMonitor = true, -- On arrival, then once per forest cycle.
     MoveDuplicateAlts = true, -- Keeper stays. Never moves the main.
-    DisconnectAfterMutation = true, -- Only when full, after Discord and Finder confirm.
+    DisconnectAfterMutation = true, -- Full only. Glitch needs Orbit confirmation, others need Discord too.
     ServerHopAfterTrade = true, -- Trade completion or an eligible balance dropping to zero with the main present.
     DisconnectAfterHarvest = false, -- Legacy option, ignored when hopping is on.
     DisconnectDelay = 2,
@@ -349,7 +349,7 @@ do
         return permitted(name)
     end
     local players=game:GetService("Players")
-    local monitoredSlot,joinedSlot
+    local monitoredSlot,joinedSlot,glitchSlot
     listen(players.PlayerAdded,function(who)
         if who.Name:lower()==Config.MainUsername:lower() then
             joinedSlot=math.floor(os.time()/300)
@@ -357,9 +357,28 @@ do
     end)
     -- Account check-ins are independent of the real-time fruit listener.
     local protectedSlot
+    local function signalRelease(report)
+        local send=request or http_request or (syn and syn.request)
+        if not report.slotToken or type(send)~="function" then return end
+        local done=false
+        task.spawn(function()
+            local ok,res=pcall(function()
+                return send({Method="POST",Url="https://mutation-tracker.onrender.com/slot-release",
+                    Headers={["Content-Type"]="application/json"},
+                    Body=game:GetService("HttpService"):JSONEncode({serverId=report.serverId:lower(),
+                        placeId=game.PlaceId,cycleStart=report.cycleStart,slotToken=report.slotToken})})
+            end)
+            done=true
+            if ok and res and tonumber(res.StatusCode)==200 then print("[Mutation] Orbit recorded slot release intent") end
+        end)
+        local limit=os.clock()+1
+        while not done and live() and os.clock()<limit do task.wait(.05) end
+    end
     local function freeSlot(report,slot)
         if not Config.DisconnectAfterMutation or not eligibleForMain(report)
-            or monitoredSlot==slot or plr.Name:lower()==Config.MainUsername:lower() then return end
+            or plr.Name:lower()==Config.MainUsername:lower() then return end
+        if report.mutation:lower():find("glitch",1,true) then glitchSlot=slot end
+        if monitoredSlot==slot then return end
         local function watching()
             return live() and not disconnecting and not postTradeHop and session.job~="" and game.JobId==session.job
                 and math.floor(os.time()/300)==slot and joinedSlot~=slot and not mainPresent()
@@ -380,9 +399,11 @@ do
         while watching() do
             if fullAndIdle() then
                 fullSince=fullSince or os.clock()
-                if os.clock()-fullSince>=Config.DisconnectDelay and watching() and fullAndIdle() then
-                    disconnectAlt(session.job,"Mutation reported. Server full, freeing a slot for main.")
-                    return
+                if os.clock()-fullSince>=(glitchSlot==slot and .5 or Config.DisconnectDelay) and watching() and fullAndIdle() then
+                    signalRelease(report)
+                    if not watching() then return end
+                    if fullAndIdle() and disconnectAlt(session.job,"Mutation reported. Server full, freeing a slot for main.") then return end
+                    fullSince=nil
                 end
             else
                 fullSince=nil
@@ -409,14 +430,23 @@ do
         if session.seen[key]==slot then return end
         session.seen[key]=slot
         local delivery
-        local confirmed=0
-        local function confirmedDelivery(success)
-            if not success or not report or not discord then return end
-            confirmed=confirmed+1
-            if confirmed==2 then freeSlot(report,slot) end
+        local orbitOK,discordOK,started=false,false,false
+        local function confirmedDelivery(channel,success)
+            if not success or not report or started then return end
+            if channel=="orbit" then orbitOK=true else discordOK=true end
+            if orbitOK and (discordOK or report.mutation:lower():find("glitch",1,true)) then
+                started=true
+                freeSlot(report,slot)
+            end
         end
         if report then
-            if eligibleForMain(report) then protectedSlot=slot end
+            if eligibleForMain(report) then
+                protectedSlot=slot
+                if Config.DisconnectAfterMutation then
+                    report.slotToken=game:GetService("HttpService"):GenerateGUID(false)
+                    report.serverFull=players.MaxPlayers>0 and #players:GetPlayers()>=players.MaxPlayers
+                end
+            end
             report.source=source
             report.timestamp=receivedAt
             report.cycleStart=slot*300
@@ -431,11 +461,11 @@ do
                     warn("[Finder] Report error")
                 end
                 delivery.finished=true
-                confirmedDelivery(ok and verified)
+                confirmedDelivery("orbit",ok and verified)
             end)
         end
         if discord then
-            task.spawn(function() confirmedDelivery(deliver(text,key,slot,receivedAt,pingEveryone,delivery)) end)
+            task.spawn(function() confirmedDelivery("discord",deliver(text,key,slot,receivedAt,pingEveryone,delivery)) end)
         end
     end
     if live() then
