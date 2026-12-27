@@ -30,7 +30,7 @@ local Config = {
     AutoTrade = true, -- Alts send directly to the configured main. The private main handles receiving.
     TradeStartSeconds = {10, 20}, -- Sender delay once the tutorial is clear.
     MinimumPoints = 500, -- Inclusive sender threshold.
-    MainUsername = "PrincipleGuru",
+    MainUsername = "DevWithJosh",
     -- Optional past trades from before this version, keyed by sender ID.
     -- Example entry inside the braces: [123456789] = true,
     AlreadyTraded = {},
