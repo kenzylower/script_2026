@@ -1133,7 +1133,7 @@ local previous = tradeEnv.EggHubTrade
 local function retryDelay()
     return math.random(Config.TradeRetrySeconds[1], Config.TradeRetrySeconds[2])
 end
-local reuse = Config.AutoTrade and previous and previous.requestVersion == 21 and previous.player == plr
+local reuse = Config.AutoTrade and previous and previous.requestVersion == 22 and previous.player == plr
     and previous.configuredMinimum == Config.MinimumPoints
     and previous.username == Config.MainUsername and previous.connection
     and previous.connection.Connected and previous.remote
@@ -1145,7 +1145,7 @@ if not reuse and previous and previous.gateListeners then
 end
 local session = reuse and previous or {player = plr, username = Config.MainUsername}
 session.teleportToMain = Config.TeleportToMain
-session.requestVersion = 21
+session.requestVersion = 22
 session.configuredMinimum = Config.MinimumPoints
 session.minimumPoints = math.max(21, tonumber(Config.MinimumPoints) or 500)
 session.alreadyTraded = Config.AlreadyTraded
@@ -1330,7 +1330,7 @@ local function startTrade(ticket)
         if action == "complete" or action == "closed" then
             if not receiver then
                 local deal=current or pending
-                local partner=type(data)=="table" and (data.partnerId or data.PartnerId or data.partnerUserId or data.PartnerUserId)
+                local partner=type(data)=="table" and (data.partnerId or data.PartnerId or data.partnerUserId or data.PartnerUserId or tonumber(data.partner))
                 if partner and tonumber(partner)~=mainId then return end
                 if action=="complete" and deal and deal.preparing then
                     settle(deal,"Game confirmed trade")
@@ -1402,7 +1402,7 @@ local function startTrade(ticket)
         local deal = current
         if not deal or not deal.open or not valid(deal) then return end
         if action == "state" and type(data) == "table" then
-            local partner = data.partnerId or data.PartnerId or data.partnerUserId or data.PartnerUserId
+            local partner = data.partnerId or data.PartnerId or data.partnerUserId or data.PartnerUserId or tonumber(data.partner)
             if partner ~= nil and tonumber(partner) ~= deal.id then
                 current = nil
                 session.stopped = true
@@ -1411,29 +1411,90 @@ local function startTrade(ticket)
                 warn("[Trade] Unexpected partner, stopped")
                 return
             end
+            if not receiver then
+                if tonumber(data.partner)~=mainId or deal.player.Name:lower()~=Config.MainUsername:lower() then
+                    deal.ready=false
+                    deal.matched=false
+                    return
+                end
+                local mine=data.mine
+                local function empty(items)
+                    return type(items)=="table" and next(items)==nil
+                end
+                local expected=deal.fruitOffer
+                if not expected then
+                    if data.readyMine or data.readyTheirs or type(mine)~="table"
+                        or tonumber(mine.points)~=0 or tonumber(mine.chocolate)~=0
+                        or not empty(mine.pets) or not empty(mine.eggs) or not empty(mine.fruits) then return end
+                    local points=tonumber(plr:GetAttribute("TimePoints"))
+                    local chocolate=tonumber(plr:GetAttribute("Chocolate"))
+                    local bag=plr:FindFirstChild("Backpack")
+                    if not points or points<session.minimumPoints or not chocolate or not bag then return end
+                    local fruits={}
+                    for _,item in ipairs(bag:GetChildren()) do
+                        if item.Name=="Sugarplum" or item.Name=="Jolly Chestnut" then
+                            table.insert(fruits,item)
+                        end
+                    end
+                    deal.preparing=true
+                    session.inTrade=true
+                    stopWaitingForPoints()
+                    deal.offered=points
+                    deal.fruitOffer={points=points,chocolate=chocolate,fruits=fruits,pets={},eggs={}}
+                    print("[Trade] Offering",points,"points",chocolate,"chocolate",#fruits,"fruits")
+                    trade:FireServer("offer",deal.fruitOffer)
+                    return
+                end
+                -- Compare the server's Tool references with the original offer, even if points tick up.
+                local matches=type(mine)=="table" and tonumber(mine.points)==expected.points
+                    and tonumber(mine.chocolate)==expected.chocolate and empty(mine.pets)
+                    and empty(mine.eggs) and type(mine.fruits)=="table"
+                if matches then
+                    local seen,count={},0
+                    for _,row in pairs(mine.fruits) do
+                        local tool=type(row)=="table" and row.Tool or row
+                        if tool then seen[tool]=true end
+                        count+=1
+                    end
+                    if count~=#expected.fruits then matches=false end
+                    for _,item in ipairs(expected.fruits) do
+                        if not seen[item] then matches=false end
+                    end
+                end
+                if not matches then
+                    local cancel=deal.ready
+                    deal.matched=false
+                    deal.ready=false
+                    deal.revision=(deal.revision or 0)+1
+                    plr:SetAttribute("KadTradeResult","Waiting for matching offer")
+                    if cancel then trade:FireServer("ready",false,{points=0,chocolate=0}) end
+                    return
+                end
+                if deal.matched then return end
+                deal.matched=true
+                local revision=deal.revision
+                task.wait(1)
+                if valid(deal) and deal.matched and revision==deal.revision then
+                    deal.ready=true
+                    trade:FireServer("ready",true,{points=expected.points,chocolate=expected.chocolate})
+                end
+                return
+            end
             if deal.preparing then return end
             deal.preparing = true
             stopWaitingForPoints()
             session.inTrade = true
-            local points, chocolate = 0, 0
-            if not receiver then
-                points = plr:GetAttribute("TimePoints") or 0
-                chocolate = plr:GetAttribute("Chocolate") or 0
-                deal.offered=tonumber(points)
-                print("[Trade] Offering", points, "points and", chocolate, "chocolate")
-                trade:FireServer("offer", {
-                    points = points, chocolate = chocolate, pets = {}, fruits = {}, eggs = {}
-                })
-            end
             task.wait(1)
             if valid(deal) then
                 deal.ready = true
-                trade:FireServer("ready", true, {points = points, chocolate = chocolate})
+                trade:FireServer("ready",true,{points=0,chocolate=0})
             end
         elseif action == "ready" and deal.ready and not deal.confirming then
+            if data==false or (type(data)=="table" and (data.ready==false or data.bothReady==false)) then return end
             deal.confirming = true
+            local revision=deal.revision
             task.wait(1)
-            if valid(deal) then
+            if valid(deal) and deal.ready and revision==deal.revision and (receiver or deal.matched) then
                 if not receiver then
                     deal.before=tonumber(plr:GetAttribute("TimePoints"))
                     deal.origin=game.JobId
@@ -1448,6 +1509,8 @@ local function startTrade(ticket)
                     end)
                 end
                 trade:FireServer("confirm", deal.id)
+            else
+                deal.confirming=false
             end
         end
     end)
@@ -2421,7 +2484,7 @@ local gui = make("ScreenGui", pg, {
     Name="KadResetPanel", ResetOnSpawn=false, DisplayOrder=2147483647,
     ScreenInsets=Enum.ScreenInsets.CoreUISafeInsets
 })
-gui:SetAttribute("KadVersion",21)
+gui:SetAttribute("KadVersion",22)
 gui:SetAttribute("KadStage","Preparing panel")
 local panel = make("Frame", gui, {
     Position=UDim2.fromOffset(2,2), BackgroundColor3=rgb(12,20,34), BorderSizePixel=0
