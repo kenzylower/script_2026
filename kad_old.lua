@@ -12,7 +12,7 @@ local Config = {
     },
     OrbitMonitor = true, -- On arrival, then once per forest cycle.
     MoveDuplicateAlts = true, -- Keeper stays. Never moves the main.
-    DisconnectAfterMutation = true, -- Full only. Glitch needs Orbit confirmation, others need Discord too.
+    DisconnectAfterMutation = true, -- Glitch leaves at any capacity after Orbit confirms. Others require full capacity and Discord too.
     ServerHopAfterTrade = true, -- Trade completion or an eligible balance dropping to zero with the main present.
     DisconnectAfterHarvest = false, -- Legacy option, ignored when hopping is on.
     DisconnectDelay = 2,
@@ -384,9 +384,12 @@ do
                 and math.floor(os.time()/300)==slot and joinedSlot~=slot and not mainPresent()
                 and plr:GetAttribute("EggHubPendingDisconnect")~=session.job
         end
-        local function fullAndIdle()
+        local function serverFull()
             local limit=tonumber(players.MaxPlayers)
-            if not limit or limit<=0 or #players:GetPlayers()<limit then return false end
+            return limit and limit>0 and #players:GetPlayers()>=limit
+        end
+        local function canLeave()
+            if glitchSlot~=slot and not serverFull() then return false end
             local trade=env.EggHubTrade
             return not (trade and (trade.inTrade or trade.walking
                 or (trade.hasPendingTrade and trade.hasPendingTrade())))
@@ -395,18 +398,19 @@ do
         monitoredSlot=slot
         if not claim("vacancy_"..session.job:lower(),slot) or not watching() then return end
         print("[Mutation] Watching capacity for main until arrival or reset")
-        local fullSince
+        local eligibleSince
         while watching() do
-            if fullAndIdle() then
-                fullSince=fullSince or os.clock()
-                if os.clock()-fullSince>=(glitchSlot==slot and .5 or Config.DisconnectDelay) and watching() and fullAndIdle() then
-                    signalRelease(report)
+            if canLeave() then
+                eligibleSince=eligibleSince or os.clock()
+                if os.clock()-eligibleSince>=(glitchSlot==slot and .5 or Config.DisconnectDelay) and watching() and canLeave() then
+                    -- Open servers already have space. Avoid adding an Orbit join delay.
+                    if serverFull() then signalRelease(report) end
                     if not watching() then return end
-                    if fullAndIdle() and disconnectAlt(session.job,"Mutation reported. Server full, freeing a slot for main.") then return end
-                    fullSince=nil
+                    if canLeave() and disconnectAlt(session.job,glitchSlot==slot and "Glitch report confirmed by Orbit." or "Mutation reported. Server full, freeing a slot for main.") then return end
+                    eligibleSince=nil
                 end
             else
-                fullSince=nil
+                eligibleSince=nil
             end
             task.wait(.5)
         end
